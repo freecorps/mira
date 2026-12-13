@@ -62,7 +62,30 @@ export interface QualityScore {
   recall: number | null
 }
 
+export type ReviewDiagnostics = Partial<
+  Record<
+    | "detected_signals"
+    | "total_signals"
+    | "locations"
+    | "overflow"
+    | "grouped"
+    | "parts"
+    | "degraded"
+    | "system_passes"
+    | "degraded_system"
+    | "critique_timeouts_or_errors"
+    | "unverified"
+    | "contradicted"
+    | "parser_drops"
+    | "self_critique"
+    | "noise_filter"
+    | "unread",
+    number
+  >
+>
+
 export interface VariantSummary {
+  diagnostics?: ReviewDiagnostics
   variant: string
   config_label: string
   prs: number
@@ -76,6 +99,8 @@ export interface VariantSummary {
 }
 
 export interface BacktestResult {
+  head_sha?: string
+  diagnostics?: ReviewDiagnostics
   variant: string
   pr_number: number
   pr_title: string
