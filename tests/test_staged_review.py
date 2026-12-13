@@ -944,7 +944,53 @@ async def test_focused_blockers_require_an_unambiguous_grade(grade, expected, pa
         assert "Verification incomplete" in result.summary
 
 
-async def test_expired_critic_withholds_blocker_and_preserves_selected_scope(monkeypatch):
+@pytest.fixture
+def expired_critic(monkeypatch):
+    import mira.core.engine as engine
+
+    original = ReviewBudget.left
+
+    def expired(self, fraction, now=None):
+        return 0 if fraction == engine.CRITIQUE_FRACTION else original(self, fraction, now)
+
+    monkeypatch.setattr(ReviewBudget, "left", expired)
+    critic = AsyncMock()
+    monkeypatch.setattr(engine, "self_critique", critic)
+    return critic
+
+
+async def test_expired_critic_withholds_warning_without_approving(expired_critic):
+    from mira.core.verdict import decide_verdict
+    from mira.models import PRInfo
+
+    async def answer(messages, tools, **kw):
+        body = json.loads(review_json("Unchecked warning"))
+        body["comments"][0].update(severity="warning", existing_code="value_0 = 0")
+        return json.dumps(body)
+
+    cfg = _engine_config(self_critique=True, focused_review=True, system_pass=False)
+    cfg.review.verdict.mode = "approve"
+    cfg.review.verdict.require_all_files_reviewed = False
+    pr = PRInfo(
+        "t", "", "main", "feature", "https://github.com/o/r/pull/1", 1, "o", "r", author="alice"
+    )
+    result = await ReviewEngine(config=cfg, llm=_model(answer)).review_diff(
+        _diff(["src/a.py", "src/b.py"])
+    )
+
+    expired_critic.assert_not_awaited()
+    assert not result.all_findings
+    assert result.skipped_paths == ["src/a.py"] and result.reviewed_paths == ["src/b.py"]
+    assert "Verification incomplete" in result.summary
+    assert decide_verdict(result, cfg, pr, "mira") is None
+    [entry] = [e for e in result.audit if e["stage"] == "unverified"]
+    assert entry["severity"] == "WARNING" and entry["path"] == "src/a.py"
+    assert entry["reason"] == "Critique budget exhausted before grading"
+
+
+async def test_expired_critic_withholds_blocker_and_preserves_selected_scope(
+    monkeypatch, expired_critic
+):
     import mira.core.engine as engine
     from mira.models import ReviewComment, Severity
 
@@ -963,14 +1009,6 @@ async def test_expired_critic_withholds_blocker_and_preserves_selected_scope(mon
         "src/a.py", 2, None, Severity.WARNING, "bug", "Scan", "Scanner", 0.99, source_pass="osv"
     )
     monkeypatch.setattr(engine, "security_review_pass", AsyncMock(return_value=[side, scanner]))
-    original = ReviewBudget.left
-
-    def expired(self, fraction, now=None):
-        return 0 if fraction == engine.CRITIQUE_FRACTION else original(self, fraction, now)
-
-    monkeypatch.setattr(ReviewBudget, "left", expired)
-    critic = AsyncMock()
-    monkeypatch.setattr(engine, "self_critique", critic)
 
     async def answer(messages, tools, **kw):
         body = json.loads(review_json("In scope"))
@@ -983,7 +1021,7 @@ async def test_expired_critic_withholds_blocker_and_preserves_selected_scope(mon
     result = await ReviewEngine(config=cfg, llm=_model(answer)).review_diff(
         _diff(["src/a.py", "src/b.py"])
     )
-    critic.assert_not_awaited()
+    expired_critic.assert_not_awaited()
     assert side.require_proven
     assert result.comments == [scanner]
     assert result.skipped_paths == ["src/a.py"] and result.reviewed_paths == ["src/b.py"]
