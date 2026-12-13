@@ -574,6 +574,53 @@ async def test_verifying_fixes_on_push_sees_the_other_files() -> None:
     assert "+readRows(rows, map)" in prompt
 
 
+async def test_unavailable_file_leaves_only_its_threads_unchecked():
+    from mira.exceptions import ProviderError
+
+    pr = _pr()
+    threads = [
+        UnresolvedThread(thread_id=tid, path=path, line=1, body="bug")
+        for tid, path in [("A", "a.py"), ("B", "a.py"), ("C", "b.py")]
+    ]
+    provider = MagicMock()
+    provider.get_unresolved_bot_threads = AsyncMock(return_value=threads)
+    provider.get_file_content = AsyncMock(
+        side_effect=[ProviderError("content unavailable"), "ok()"]
+    )
+    provider.get_pr_diff = AsyncMock(return_value="")
+    provider.resolve_threads = AsyncMock(return_value=1)
+    llm = MagicMock()
+    llm.generate_object = AsyncMock(
+        return_value=MagicMock(
+            results=[MagicMock(id="A", fixed=True), MagicMock(id="C", fixed=True)]
+        )
+    )
+    checked, resolved, remaining, decisions = await resolve_verified_threads(
+        provider, llm, pr, "mira", False
+    )
+    assert (checked, resolved) == (1, 1)
+    assert remaining == threads[:2] and [d.thread_id for d in decisions] == ["C"]
+    assert provider.get_file_content.await_count == 2
+    provider.get_file_content.assert_awaited_with(pr, "b.py", "head2")
+    provider.resolve_threads.assert_awaited_once_with(pr, ["C"])
+
+
+async def test_all_unavailable_files_skip_verification_and_resolution():
+    threads = [UnresolvedThread(thread_id="T", path="a.py", line=1, body="bug")]
+    provider = MagicMock()
+    provider.get_unresolved_bot_threads = AsyncMock(return_value=threads)
+    provider.get_file_content = AsyncMock(side_effect=TimeoutError())
+    llm = MagicMock()
+    assert await resolve_verified_threads(provider, llm, _pr(), "mira", False) == (
+        0,
+        0,
+        threads,
+        [],
+    )
+    llm.generate_object.assert_not_called()
+    provider.resolve_threads.assert_not_called()
+
+
 async def test_verifying_fixes_survives_an_unreadable_diff() -> None:
     provider = MagicMock()
     provider.get_unresolved_bot_threads = AsyncMock(
