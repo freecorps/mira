@@ -574,6 +574,53 @@ async def test_verifying_fixes_on_push_sees_the_other_files() -> None:
     assert "+readRows(rows, map)" in prompt
 
 
+async def test_unavailable_file_leaves_only_its_threads_unchecked():
+    from mira.exceptions import ProviderError
+
+    pr = _pr()
+    threads = [
+        UnresolvedThread(thread_id=tid, path=path, line=1, body="bug")
+        for tid, path in [("A", "a.py"), ("B", "a.py"), ("C", "b.py")]
+    ]
+    provider = MagicMock()
+    provider.get_unresolved_bot_threads = AsyncMock(return_value=threads)
+    provider.get_file_content = AsyncMock(
+        side_effect=[ProviderError("content unavailable"), "ok()"]
+    )
+    provider.get_pr_diff = AsyncMock(return_value="")
+    provider.resolve_threads = AsyncMock(return_value=1)
+    llm = MagicMock()
+    llm.generate_object = AsyncMock(
+        return_value=MagicMock(
+            results=[MagicMock(id="A", fixed=True), MagicMock(id="C", fixed=True)]
+        )
+    )
+    checked, resolved, remaining, decisions = await resolve_verified_threads(
+        provider, llm, pr, "mira", False
+    )
+    assert (checked, resolved) == (1, 1)
+    assert remaining == threads[:2] and [d.thread_id for d in decisions] == ["C"]
+    assert provider.get_file_content.await_count == 2
+    provider.get_file_content.assert_awaited_with(pr, "b.py", "head2")
+    provider.resolve_threads.assert_awaited_once_with(pr, ["C"])
+
+
+async def test_all_unavailable_files_skip_verification_and_resolution():
+    threads = [UnresolvedThread(thread_id="T", path="a.py", line=1, body="bug")]
+    provider = MagicMock()
+    provider.get_unresolved_bot_threads = AsyncMock(return_value=threads)
+    provider.get_file_content = AsyncMock(side_effect=TimeoutError())
+    llm = MagicMock()
+    assert await resolve_verified_threads(provider, llm, _pr(), "mira", False) == (
+        0,
+        0,
+        threads,
+        [],
+    )
+    llm.generate_object.assert_not_called()
+    provider.resolve_threads.assert_not_called()
+
+
 async def test_verifying_fixes_survives_an_unreadable_diff() -> None:
     provider = MagicMock()
     provider.get_unresolved_bot_threads = AsyncMock(
@@ -612,10 +659,23 @@ async def test_thread_never_guesses_between_duplicate_basenames_or_fetches_arbit
         return_value=_file_diff("a/lib.py", "a", "b") + _file_diff("b/lib.py", "a", "b")
     )
     provider.get_file_content = AsyncMock(return_value="app()")
+    pr = _pr()
     await thread_code_context(
-        provider, _pr(), "app.py", 1, reply="lib.py, ../../outside.py or src/secret.py"
+        provider, pr, "app.py", 1, reply="lib.py, ../../outside.py or src/secret.py"
     )
-    assert provider.get_file_content.await_count == 1
+    provider.get_file_content.assert_awaited_once_with(pr, "app.py", "head2")
+
+
+async def test_code_field_names_do_not_request_pr_metadata():
+    pr = _pr()
+    pr.description = "context unrelated to this code"
+    provider = MagicMock()
+    provider.get_file_content = AsyncMock(return_value="return title()")
+    provider.get_pr_diff = AsyncMock(return_value="")
+    text = await thread_code_context(
+        provider, pr, "app.py", 1, reply="title() reads description from the database"
+    )
+    assert pr.description not in text
 
 
 async def test_metadata_is_bounded_and_available_without_push():
@@ -662,3 +722,21 @@ async def test_each_quoted_file_gets_its_own_line_window():
     assert "src/a.py row 80" in text and "src/b.py row 220" in text
     assert "src/a.py row 220" not in text and "src/b.py row 80" not in text
     assert "src/app.py row 220" not in text
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        ("src/a.py:80 (also line 300 there)", [80, 300]),
+        ("linha 8 e linha 10", [8, 10]),
+        ("src/a.py#L80 and src/b.py:220", [80]),
+        ("see Makefile:220", []),
+        ("src/b.py:220", []),
+        ("src/a.py and src/b.py, line 25", []),
+        ("src/a.py:12, line 12, line 14", [12, 14]),
+    ],
+)
+def test_line_fallback_does_not_reassign_another_files_anchors(reply, expected):
+    from mira.platforms.thread_context import _file_lines
+
+    assert _file_lines(reply, "src/a.py") == expected

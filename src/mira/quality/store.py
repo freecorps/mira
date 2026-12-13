@@ -329,7 +329,7 @@ class QualityStore:
             + _RUN_COLUMNS
             + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(id) DO UPDATE SET status=excluded.status, "
-            "summary_json=excluded.summary_json, notes_json=excluded.notes_json, params_json=excluded.params_json, "
+            "summary_json=excluded.summary_json, notes_json=excluded.notes_json, "
             "total_cost_usd=excluded.total_cost_usd, finished_at=excluded.finished_at",
             (
                 run.id,
@@ -338,15 +338,7 @@ class QualityStore:
                 self._repo() or run.repo,
                 run.status,
                 _dumps(run.variants),
-                _dumps(
-                    {
-                        **run.params,
-                        "_diagnostics": {
-                            f"{r.variant}:{r.pr_number}": [r.head_sha, r.diagnostics]
-                            for r in run.results
-                        },
-                    }
-                ),
+                _dumps(run.params),
                 _dumps([s.to_dict() for s in run.summaries()]),
                 _dumps(run.notes),
                 float(run.estimated_cost_usd),
@@ -392,7 +384,15 @@ class QualityStore:
                 result.error,
                 result.skipped_reason,
                 int(result.blocked_writes),
-                _dumps([f.to_dict() for f in result.findings]),
+                # A worker can stop after this insert, before saving run totals.
+                # Persist the snapshot and its findings in the same statement.
+                _dumps(
+                    {
+                        "findings": [f.to_dict() for f in result.findings],
+                        "head_sha": result.head_sha,
+                        "diagnostics": result.diagnostics,
+                    }
+                ),
                 _dumps([s.to_dict() for s in result.signals]),
                 time.time(),
             ),
@@ -468,7 +468,7 @@ class QualityStore:
         for row in result_rows:
             result = self._result_from_row(row)
             key = f"{result.variant}:{result.pr_number}"
-            if key in diagnostics:
+            if key in diagnostics and not result.head_sha and not result.diagnostics:
                 result.head_sha, result.diagnostics = diagnostics[key]
             run.results.append(result)
             results.append(result.to_dict())
@@ -478,7 +478,11 @@ class QualityStore:
 
     @staticmethod
     def _result_from_row(row: tuple) -> PRBacktest:
-        findings = [ScoredFinding(**item) for item in _loads(row[18], []) if isinstance(item, dict)]
+        payload = _loads(row[18], [])
+        # Older rows hold a bare list. Some runs kept diagnostics in params.
+        meta = payload if isinstance(payload, dict) else {}
+        items = meta.get("findings", []) if isinstance(payload, dict) else payload
+        findings = [ScoredFinding(**item) for item in items if isinstance(item, dict)]
         signals = [Signal(**item) for item in _loads(row[19], []) if isinstance(item, dict)]
         return PRBacktest(
             variant=str(row[0] or "A"),
@@ -487,6 +491,8 @@ class QualityStore:
             pr_url=str(row[3] or ""),
             merged_at=float(row[4] or 0.0),
             findings=findings,
+            head_sha=meta.get("head_sha", ""),
+            diagnostics=meta.get("diagnostics", {}),
             signals=signals,
             score=Score(
                 findings=int(row[5] or 0),
