@@ -37,7 +37,12 @@ from mira.core.multipass import (
     vote_audit,
     with_reading_order,
 )
-from mira.core.noise_filter import confidence_floor, drop_already_posted, filter_noise
+from mira.core.noise_filter import (
+    confidence_floor,
+    consolidate_verified,
+    drop_already_posted,
+    filter_noise,
+)
 from mira.core.passes import (
     agentic_review_loop,
     dependency_review_pass,
@@ -3200,14 +3205,16 @@ class ReviewEngine:
                 blockers = [c for c in model_drafts if c.severity == Severity.BLOCKER]
                 for c in blockers:
                     c.require_proven = True
+                if left is not None and left <= 0:
+                    # Already marked blockers still need proof. The final
+                    # coverage pass withholds ungraded drafts without a call.
+                    return comments
                 others = [c for c in model_drafts if c.severity != Severity.BLOCKER]
                 size = min(size, 4)
                 batches = [[c] for c in blockers] + [
                     others[i : i + size] for i in range(0, len(others), size)
                 ]
                 seconds = left
-                if left is not None and left <= 0:
-                    return comments
             graded = await _asyncio.gather(
                 *(
                     within(
@@ -3680,19 +3687,16 @@ class ReviewEngine:
                     audit.append(
                         _audit_drop(c, "unverified", "No unambiguous evidence grade in time")
                     )
-            if incomplete:
-                unread_paths.update(incomplete.intersection(selected_paths))
-                selected_paths = [p for p in selected_paths if p not in incomplete]
-                skipped_paths_only = sorted({*skipped_paths_only, *incomplete})
-            # Only verified occurrences can be attached to another finding.
-            final_comments = filter_noise(
-                verified,
-                self.config.filter,
-                review_round=review_round,
-                group_findings=self.config.review.group_findings,
-                apply_cap=False,
-            )
-            _audit_stage(audit, "noise_filter", verified, final_comments)
+            # Side passes can cite paths outside the selected files. Record
+            # all withheld drafts, but only change coverage within this scope.
+            affected = incomplete.intersection(selected_paths)
+            if affected:
+                unread_paths.update(affected)
+                selected_paths = [p for p in selected_paths if p not in affected]
+                skipped_paths_only = sorted({*skipped_paths_only, *affected})
+            final_comments = consolidate_verified(verified, group=self.config.review.group_findings)
+            retained = [member for c in final_comments for member in (c, *c.occurrences)]
+            _audit_stage(audit, "noise_filter", verified, retained)
         # A blocker too few passes voted for stands only on a `proven` grade;
         # one the critic did not prove (or never graded) goes here.
         final_comments, unproven = drop_unproven(final_comments)

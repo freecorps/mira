@@ -944,6 +944,120 @@ async def test_focused_blockers_require_an_unambiguous_grade(grade, expected, pa
         assert "Verification incomplete" in result.summary
 
 
+async def test_expired_critic_withholds_blocker_and_preserves_selected_scope(monkeypatch):
+    import mira.core.engine as engine
+    from mira.models import ReviewComment, Severity
+
+    side = ReviewComment(
+        "external.py",
+        1,
+        None,
+        Severity.BLOCKER,
+        "bug",
+        "Outside scope",
+        "Side draft",
+        0.99,
+        source_pass="security",
+    )
+    scanner = ReviewComment(
+        "src/a.py", 2, None, Severity.WARNING, "bug", "Scan", "Scanner", 0.99, source_pass="osv"
+    )
+    monkeypatch.setattr(engine, "security_review_pass", AsyncMock(return_value=[side, scanner]))
+    original = ReviewBudget.left
+
+    def expired(self, fraction, now=None):
+        return 0 if fraction == engine.CRITIQUE_FRACTION else original(self, fraction, now)
+
+    monkeypatch.setattr(ReviewBudget, "left", expired)
+    critic = AsyncMock()
+    monkeypatch.setattr(engine, "self_critique", critic)
+
+    async def answer(messages, tools, **kw):
+        body = json.loads(review_json("In scope"))
+        body["comments"][0].update(severity="blocker", confidence=0.99, existing_code="value_0 = 0")
+        return json.dumps(body)
+
+    cfg = _engine_config(
+        self_critique=True, focused_review=True, security_pass=True, system_pass=False
+    )
+    result = await ReviewEngine(config=cfg, llm=_model(answer)).review_diff(
+        _diff(["src/a.py", "src/b.py"])
+    )
+    critic.assert_not_awaited()
+    assert side.require_proven
+    assert result.comments == [scanner]
+    assert result.skipped_paths == ["src/a.py"] and result.reviewed_paths == ["src/b.py"]
+    assert result.reviewed_files == 1
+    assert {e["path"] for e in result.audit if e["stage"] == "unverified"} == {
+        "external.py",
+        "src/a.py",
+    }
+
+
+async def test_failed_critic_batch_leaves_sibling_batch_verified(monkeypatch):
+    import mira.core.engine as engine
+
+    async def grade(llm, comments, **kw):
+        [c] = comments
+        if c.title == "Failure":
+            raise RuntimeError("one batch failed")
+        c.critique_grade = "proven"
+        c.require_proven = False
+        return comments
+
+    monkeypatch.setattr(engine, "self_critique", grade)
+
+    async def answer(messages, tools, **kw):
+        body = json.loads(review_json("Failure", "Success"))
+        for c in body["comments"]:
+            c.update(severity="blocker", confidence=0.99, existing_code="value_0 = 0")
+        body["comments"][1]["path"] = "src/b.py"
+        return json.dumps(body)
+
+    cfg = _engine_config(self_critique=True, focused_review=True, system_pass=False)
+    result = await ReviewEngine(config=cfg, llm=_model(answer)).review_diff(
+        _diff(["src/a.py", "src/b.py"])
+    )
+    assert [c.title for c in result.comments] == ["Success"]
+    assert result.skipped_paths == ["src/a.py"]
+    assert any(
+        e["stage"] == "stage_left_out" and e["what"] == "Self-critique batch" for e in result.audit
+    )
+    assert not any(e["stage"] == "chunk_failed" for e in result.audit)
+
+
+@pytest.mark.parametrize("group", [True, False])
+async def test_focused_distinct_claims_survive_and_exact_copies_collapse(group):
+    async def answer(messages, tools, **kw):
+        if tools[0]["function"]["name"] == "submit_critique":
+            return json.dumps(
+                {"verdicts": [{"index": "0", "evidence": "proven", "reason": "line one"}]}
+            )
+        body = json.loads(review_json("Claim A", "Claim B", "Claim B", "Claim B"))
+        for c in body["comments"]:
+            c.update(severity="blocker", confidence=0.99, existing_code="value_0 = 0")
+        body["comments"][-1]["path"] = "src/b.py"
+        return json.dumps(body)
+
+    cfg = _engine_config(
+        self_critique=True, focused_review=True, system_pass=False, group_findings=group
+    )
+    result = await ReviewEngine(config=cfg, llm=_model(answer)).review_diff(
+        _diff(["src/a.py", "src/b.py"])
+    )
+    assert len(result.comments) == (2 if group else 3)
+    locations = [
+        (member.title, member.path) for c in result.comments for member in (c, *c.occurrences)
+    ]
+    assert sorted(locations) == [
+        ("Claim A", "src/a.py"),
+        ("Claim B", "src/a.py"),
+        ("Claim B", "src/b.py"),
+    ]
+    assert not result.skipped_paths
+    assert sum(e["stage"] == "noise_filter" for e in result.audit) == 1
+
+
 async def test_focused_grade_before_duplicate_filter():
     calls = []
 
