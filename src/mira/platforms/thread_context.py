@@ -167,13 +167,18 @@ def _file_lines(reply: str, target: str) -> list[int]:
         # returned by mentions_in. Remove them before scanning bare lines.
         if name.lower() in {"line", "lines", "linha", "linhas", "l"}:
             return match[0]
+        # Consume times and ratios so :05 in 14:05 cannot become a line.
+        if name.isdecimal():
+            return " "
         names.add(name)
         number = int(match[2])
         if matches(name) and number > 0 and number not in anchors:
             anchors.append(number)
         return " "
 
-    remaining = re.sub(r"(?<![\w./-])([\w./-]+)`?(?::|#L)(\d{1,6})\b", bind, reply, flags=re.I)
+    remaining = re.sub(
+        r"(?<![\w./-])([\w./-]+)`?(?::|#L)(\d{1,6})(?::\d{1,6})?\b", bind, reply, flags=re.I
+    )
     if not names or all(matches(name) for name in names):
         anchors.extend(n for n in referenced_lines(remaining) if n not in anchors)
     return anchors[:3]
