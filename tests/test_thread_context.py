@@ -722,3 +722,21 @@ async def test_each_quoted_file_gets_its_own_line_window():
     assert "src/a.py row 80" in text and "src/b.py row 220" in text
     assert "src/a.py row 220" not in text and "src/b.py row 80" not in text
     assert "src/app.py row 220" not in text
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        ("src/a.py:80 (also line 300 there)", [80, 300]),
+        ("linha 8 e linha 10", [8, 10]),
+        ("src/a.py#L80 and src/b.py:220", [80]),
+        ("see Makefile:220", []),
+        ("src/b.py:220", []),
+        ("src/a.py and src/b.py, line 25", []),
+        ("src/a.py:12, line 12, line 14", [12, 14]),
+    ],
+)
+def test_line_fallback_does_not_reassign_another_files_anchors(reply, expected):
+    from mira.platforms.thread_context import _file_lines
+
+    assert _file_lines(reply, "src/a.py") == expected
