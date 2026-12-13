@@ -108,7 +108,11 @@ async def pr_hunk(provider: Any, pr_info: Any, path: str, line: int) -> str:
     diff_text = await provider.get_pr_diff(pr_info)
     if not isinstance(diff_text, str):
         return ""
-    file = next((item for item in parse_diff(diff_text).files if item.path == path), None)
+    return _nearest_hunk(parse_diff(diff_text).files, path, line)
+
+
+def _nearest_hunk(files: list, path: str, line: int) -> str:
+    file = next((item for item in files if item.path == path), None)
     if file is None or not file.hunks:
         return ""
 
@@ -149,6 +153,46 @@ def changes_since_finding(
     return lead + "\n" + rendered
 
 
+async def _mentioned_windows(
+    provider: Any, pr_info: Any, files: list, path: str, reply: str
+) -> list[str]:
+    """Read at most two files named in the reply, scoped to this PR at its SHA."""
+    head = getattr(pr_info, "head_sha", "")
+    if not head or not reply or not hasattr(provider, "get_file_content"):
+        return []
+    paths = {f.path for f in files if not f.is_binary}
+    selected = []
+    for name in sorted(mentions_in(reply).paths, key=lambda p: (-len(p), p)):
+        matches = [name] if name in paths else [p for p in paths if p.endswith("/" + name)]
+        if len(matches) != 1 or matches[0] == path or matches[0] in selected:
+            continue
+        target = matches[0]
+        if not re.fullmatch(r"[\w@./+-]{1,240}", target) or any(
+            p in ("", ".", "..") for p in target.split("/")
+        ):
+            continue
+        selected.append(target)
+        if len(selected) == 2:
+            break
+
+    async def read(target: str) -> str:
+        try:
+            content = await asyncio.wait_for(
+                provider.get_file_content(pr_info, target, head), timeout=4
+            )
+            if isinstance(content, str) and content:
+                file = next(f for f in files if f.path == target)
+                centres = referenced_lines(reply) or [h.target_start for h in file.hunks[:2]]
+                window = numbered_windows(content, centres or [1], 20)
+                if window:
+                    return f"Referenced file at {head[:12]} ({target}):\n" + window[:3000]
+        except Exception as exc:
+            logger.debug("Could not load %s for a thread reply: %s", target, exc)
+        return f"No readable window for {target} at {head[:12]}. Its contents are unknown."
+
+    return list(await asyncio.gather(*(read(p) for p in selected)))
+
+
 async def thread_code_context(
     provider: Any,
     pr_info: Any,
@@ -167,9 +211,16 @@ async def thread_code_context(
     request's hunk at the line. ``mention_text`` (the finding, the thread so
     far) adds to ``reply`` in deciding which changed files come first.
     """
-    if not path:
-        return ""
     parts: list[str] = []
+    if re.search(r"\b(description|descriç[ãa]o|descricao|t[ií]tulo|title|pr body)\b", reply, re.I):
+        description = getattr(pr_info, "description", "")
+        title = getattr(pr_info, "title", "")
+        if isinstance(description, str) and isinstance(title, str):
+            parts.append(
+                f"Current PR metadata (editable without a push, not code evidence):\n{title[:200]}\n{description[:2400]}"
+            )
+    if not path:
+        return "\n\n".join(parts)
     head = getattr(pr_info, "head_sha", "") or getattr(pr_info, "head_branch", "")
     try:
         if head and hasattr(provider, "get_file_content"):
@@ -185,7 +236,9 @@ async def thread_code_context(
     try:
         current = getattr(pr_info, "head_sha", "") or ""
         if finding_head_sha and current and finding_head_sha == current:
-            parts.append("Nothing has been pushed to the pull request since the comment was made.")
+            parts.append(
+                f"The finding and this check have the same head {current[:12]}. PR metadata may have changed independently."
+            )
         elif finding_head_sha and current:
             compare = await provider.get_compare_diff(pr_info, finding_head_sha, current)
             text = (
@@ -199,11 +252,15 @@ async def thread_code_context(
                 if isinstance(compare, str) and compare.strip()
                 else ""
             )
-            parts.append(text or "No file has changed since the comment was made.")
+            parts.append(text or "No usable comparison between the two heads. Changes are unknown.")
     except Exception as exc:
         logger.debug("Could not diff the pull request since the finding on %s: %s", path, exc)
+        parts.append("Comparison unavailable. Changes are unknown.")
     try:
-        hunk = await pr_hunk(provider, pr_info, path, line)
+        raw = await provider.get_pr_diff(pr_info)
+        files = parse_diff(raw).files if isinstance(raw, str) else []
+        parts.extend(await _mentioned_windows(provider, pr_info, files, path, reply))
+        hunk = _nearest_hunk(files, path, line)
         if hunk:
             parts.append("Pull request diff hunk at the comment's line:\n" + hunk)
     except Exception as exc:

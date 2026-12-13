@@ -172,7 +172,7 @@ async def test_thread_context_says_when_nothing_was_pushed() -> None:
     )
 
     provider.get_compare_diff.assert_not_awaited()
-    assert "Nothing has been pushed to the pull request since the comment" in text
+    assert "same head head1" in text
 
 
 # ── The lookups at the head ──────────────────────────────────────────────────
@@ -590,3 +590,57 @@ async def test_verifying_fixes_survives_an_unreadable_diff() -> None:
 
     assert (checked, resolved) == (1, 0)
     assert "Changes elsewhere" not in llm.generate_object.await_args.args[0][1]["content"]
+
+
+async def test_thread_reads_a_named_file_at_head_outside_the_hunk():
+    provider = MagicMock()
+    provider.get_pr_diff = AsyncMock(return_value=_file_diff("src/lib.py", "pass", "run()"))
+    provider.get_file_content = AsyncMock(side_effect=["app()", "\n" * 119 + "fixed_at_120()"])
+    provider.get_compare_diff = AsyncMock(return_value="")
+    pr = _pr()
+    text = await thread_code_context(
+        provider, pr, "src/app.py", 1, reply="corrigido no lib.py:120", finding_head_sha="head1"
+    )
+    provider.get_file_content.assert_awaited_with(pr, "src/lib.py", "head2")
+    assert "fixed_at_120" in text and "Changes are unknown" in text
+    assert "No file has changed" not in text
+
+
+async def test_thread_never_guesses_between_duplicate_basenames_or_fetches_arbitrary_files():
+    provider = MagicMock()
+    provider.get_pr_diff = AsyncMock(
+        return_value=_file_diff("a/lib.py", "a", "b") + _file_diff("b/lib.py", "a", "b")
+    )
+    provider.get_file_content = AsyncMock(return_value="app()")
+    await thread_code_context(
+        provider, _pr(), "app.py", 1, reply="lib.py, ../../outside.py or src/secret.py"
+    )
+    assert provider.get_file_content.await_count == 1
+
+
+async def test_metadata_is_bounded_and_available_without_push():
+    pr = _pr()
+    pr.description = "New API contract " + "x" * 3000 + "trailing"
+    provider = MagicMock()
+    provider.get_pr_diff = AsyncMock(return_value="")
+    provider.get_file_content = AsyncMock(return_value="")
+    text = await thread_code_context(
+        provider, pr, "app.py", 1, reply="atualizei a descrição", finding_head_sha="head2"
+    )
+    assert "New API contract" in text and "trailing" not in text
+    assert "same head head2" in text
+
+
+async def test_string_false_is_not_a_verified_fix():
+    from mira.platforms.handlers import _recheck_finding
+
+    llm = MagicMock()
+    llm.complete_with_tools = AsyncMock(return_value='{"resolved":"false","reply":"OK"}')
+    assert await _recheck_finding(
+        llm,
+        original_suggestion="bug",
+        user_reply="fixed",
+        comment_path="a",
+        comment_line=1,
+        code_context="ctx",
+    ) == (None, "")
