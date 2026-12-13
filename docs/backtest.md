@@ -125,7 +125,7 @@ the same signals. Each signal counts at most once. This measures line
 coverage, so two unrelated issues on adjacent lines can still match.
 
 JSON includes the replay head when supplied by the provider, counts of
-degraded part attempts, unread files, missed critique batches and parser
+degraded part attempts, skipped files, missed critique batches and parser
 rejections by reason. These are event counts. Grouping can remove a draft
 from the main list while retaining its location. The audit text, tool
 arguments and model output stay out of diagnostics. Older runs lack these

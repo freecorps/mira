@@ -69,24 +69,27 @@ def render_markdown(run: BacktestRun) -> str:
     summaries = run.summaries()
     lines.extend(_summary_row(s) for s in summaries)
 
-    lines += [
-        "",
-        "## Coverage and presentation",
-        "",
-        "Signal matches use line proximity. Locations include grouped and overflow findings.",
-        "",
-        "| Variant | Matched signals (all locations) | Locations | Overflow | Grouped | Degraded parts | Missed critique batches | Parser drops | Unread files |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
-    ]
-    for summary in summaries:
-        d = summary.diagnostics
-        if d:
-            lines.append(
-                f"| {summary.variant} | {d.get('detected_signals', 0)}/{d.get('total_signals', 0)} "
-                f"| {d.get('locations', 0)} | {d.get('overflow', 0)} | {d.get('grouped', 0)} "
-                f"| {d.get('degraded', 0)}/{d.get('parts', 0)} | {d.get('critique_timeouts_or_errors', 0)} "
-                f"| {d.get('parser_drops', 0)} | {d.get('unread', 0)} |"
-            )
+    if any(s.diagnostics for s in summaries):
+        lines += [
+            "",
+            "## Coverage and presentation",
+            "",
+            "Counts are totals per variant. Matches use line proximity. Locations include grouped and overflow findings.",
+            "",
+            "| Variant | Matched signals (all locations) | Locations | Overflow | Grouped occurrences | Degraded parts | Degraded system passes | Missed critique batches | Ungraded drafts | Parser drops | Skipped files |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+        for summary in summaries:
+            d = summary.diagnostics
+            if d:
+                lines.append(
+                    f"| {summary.variant} | {d.get('detected_signals', 0)}/{d.get('total_signals', 0)} "
+                    f"| {d.get('locations', 0)} | {d.get('overflow', 0)} | {d.get('grouped', 0)} "
+                    f"| {d.get('degraded', 0)}/{d.get('parts', 0)} | "
+                    f"{d.get('degraded_system', 0)}/{d.get('system_passes', 0)} | "
+                    f"{d.get('critique_timeouts_or_errors', 0)} | {d.get('unverified', 0)} "
+                    f"| {d.get('parser_drops', 0)} | {d.get('unread', 0)} |"
+                )
     by_name = {s.variant: s for s in summaries}
     if "A" in by_name and "B" in by_name:
         a, b = by_name["A"], by_name["B"]
