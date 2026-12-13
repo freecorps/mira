@@ -263,7 +263,14 @@ verification. The review-tier critic uses the degraded reasoning setting.
 Each blocker gets its own check and needs a `proven` grade. Other model
 findings share checks in groups of at most four. The critic pool respects
 `max_concurrent_chunks`. Extra calls can raise costs on noisy changes.
-Grouping waits until after grading. Deterministic OSV matches bypass the critic.
+Grouping waits until after grading. Only identical claims (category, title
+and body) at the same location collapse. When grouping is enabled, copies at
+other locations remain as occurrences. Deterministic OSV matches bypass the critic.
+
+Decimal string indices are compared as integers, so two grades for `0`
+and `"0"` are ambiguous. A failed batch withholds only its own drafts.
+Unverified drafts from side passes remain in the audit, but only selected
+files can move from reviewed to skipped.
 
 Missing, malformed or repeated grades and timed-out checks withhold the
 affected drafts, mark coverage incomplete and prevent automatic approval.
