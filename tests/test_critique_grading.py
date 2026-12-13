@@ -242,3 +242,15 @@ async def test_a_plausible_draft_naming_no_file_gets_no_second_call():
     kept = await self_critique(AsyncMock(), comments, source_fetcher=_Source({}), critic_llm=critic)
     assert kept == []
     assert critic.complete_with_tools.await_count == 1
+
+
+def test_focused_indices_normalize_before_rejecting_duplicate_grades():
+    from mira.core.passes import _unique_grades
+
+    def grade(index):
+        return {"index": index, "evidence": "proven", "reason": "confirmed"}
+
+    assert _unique_grades([grade("0")]) == [grade(0)]
+    assert _unique_grades([grade(0), grade("0"), grade("1")]) == [grade(1)]
+    for invalid in (True, False, -1, 0.0, "0.0", "-1", "0e0", "0" * 5000):
+        assert _unique_grades([grade(invalid)]) == []
