@@ -966,16 +966,35 @@ async def test_focused_grade_before_duplicate_filter():
 
 
 def test_questions_track_new_line_numbers_without_copying_source():
+    from mira.core.diff_parser import parse_diff
     from mira.core.review_questions import review_questions
 
-    file = _diff_file("a.py", 40, ["pass"])
-    file.hunks[
-        0
-    ].content = "@@ -1,2 +40,3 @@\n-release()\n context\n+await gather(secret_input)\n+retry()\n"
+    [file] = parse_diff(
+        "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n"
+        "@@ -1,2 +40,3 @@\n-release()\n context\n+await gather(secret_input)\n+retry()\n"
+    ).files
     questions = review_questions([file])
     assert "a.py:41" in questions and "a.py:42" in questions
     assert "secret_input" not in questions and "acquired resource" not in questions
     assert review_questions([_diff_file("b.py", 1, ["mycache = 1"])]) == ""
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "# type: ignore",
+        "type Item int",
+        "def gather(items):",
+        "// retry on timeout",
+        "value = type(x)",
+        "x: type",
+        "gather_metrics()",
+    ],
+)
+def test_no_contract_or_task_question_for_incidental_tokens(code):
+    from mira.core.review_questions import review_questions
+
+    assert review_questions([_diff_file("a.py", 1, [code])]) == ""
 
 
 def test_questions_bounded_and_prioritize_lifecycle_across_files():
@@ -988,6 +1007,8 @@ def test_questions_bounded_and_prioritize_lifecycle_across_files():
     questions = review_questions(files)
     assert questions.count("\n- ") == 4
     assert questions.count("b.py:") == 1 and "b.py:3" in questions
+    assert "a.py:1" in questions and "a.py:2" in questions and "a.py:3" in questions
+    assert "a.py:4" not in questions and "a.py:5" not in questions
     files[0].path = "a\nb.py"
     assert review_questions(files[:1]) == ""
 
