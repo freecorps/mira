@@ -3180,6 +3180,11 @@ class ReviewEngine:
         # Findings a part already had verified (by id), so the pass after the
         # parts does not grade them twice.
         verified_ids: set[int] = set()
+        incomplete: set[str] = set()
+
+        def _withhold(draft: ReviewComment, reason: str) -> None:
+            incomplete.add(draft.path)
+            audit.append(_audit_drop(draft, "unverified", reason))
 
         async def _grade(batch: list[ReviewComment]) -> list[ReviewComment]:
             return await self_critique(
@@ -3205,8 +3210,8 @@ class ReviewEngine:
         async def _verify(comments: list[ReviewComment]) -> list[ReviewComment]:
             """Grade ``comments`` in batches side by side, within the budget.
 
-            A batch that does not finish by the verification deadline keeps
-            its drafts, as a failed critique always has.
+            Each failed batch falls back to its drafts independently. Focused
+            review withholds ungraded drafts before publication.
             """
             if not comments:
                 return comments
@@ -3226,9 +3231,11 @@ class ReviewEngine:
                 for c in blockers:
                     c.require_proven = True
                 if left is not None and left <= 0:
-                    # Already marked blockers still need proof. The final
-                    # coverage pass withholds ungraded drafts without a call.
-                    return comments
+                    # Record every severity before removing drafts. Without
+                    # this audit trail an expired review could auto-approve.
+                    for draft in model_drafts:
+                        _withhold(draft, "Critique budget exhausted before grading")
+                    return [c for c in comments if c.source_pass == "osv"]
                 others = [c for c in model_drafts if c.severity != Severity.BLOCKER]
                 size = min(size, 4)
                 batches = [[c] for c in blockers] + [
@@ -3696,17 +3703,13 @@ class ReviewEngine:
                         ]
             except Exception as exc:
                 logger.warning("Self-critique pass failed, keeping original comments: %s", exc)
-        incomplete: set[str] = set()
         if focused:
             verified = []
             for c in final_comments:
                 if c.source_pass == "osv" or c.critique_grade in ("proven", "plausible"):
                     verified.append(c)
                 else:
-                    incomplete.add(c.path)
-                    audit.append(
-                        _audit_drop(c, "unverified", "No unambiguous evidence grade in time")
-                    )
+                    _withhold(c, "No unambiguous evidence grade in time")
             # Side passes can cite paths outside the selected files. Record
             # all withheld drafts, but only change coverage within this scope.
             affected = incomplete.intersection(selected_paths)
