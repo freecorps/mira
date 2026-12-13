@@ -772,3 +772,51 @@ async def test_webhook_survives_an_unusable_quality_store() -> None:
             provider, await provider.get_pr_info("x/9"), config=_mira_config()
         )
     assert bugs == []
+
+
+async def test_backtest_http_detail_preserves_same_commit_metrics_for_admins():
+    import httpx
+    from fastapi import FastAPI
+
+    from mira.dashboard.api import router
+    from mira.quality.models import BacktestRun, PRBacktest
+
+    run = BacktestRun(
+        id="paired",
+        platform="github",
+        owner="acme",
+        repo="app",
+        variants={"A": "standard", "B": "focused"},
+    )
+    with open_quality_store("acme", "app") as store:
+        store.save_backtest_run(run)
+        for variant in run.variants:
+            store.save_backtest_result(
+                run.id,
+                PRBacktest(
+                    variant,
+                    7,
+                    head_sha="abcdef",
+                    diagnostics={"total_signals": 0, "detected_signals": 0},
+                ),
+            )
+
+    app = FastAPI()
+    app.include_router(router)
+
+    @app.middleware("http")
+    async def session(request, call_next):
+        request.state.user = _admin(request.headers.get("role") == "admin").state.user
+        return await call_next(request)
+
+    url = "/api/quality/backtests/acme/app/paired"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        assert (await client.get(url)).status_code == 403
+        response = await client.get(url, headers={"role": "admin"})
+    assert response.status_code == 200
+    payload = response.json()["run"]
+    assert payload["paired"]["prs"] == 1
+    assert payload["results"][0]["head_sha"] == "abcdef"
+    assert payload["results"][0]["diagnostics"]["total_signals"] == 0
