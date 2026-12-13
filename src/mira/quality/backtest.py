@@ -502,7 +502,7 @@ def review_diagnostics(
         elif stage == "parser_drop":
             counts["parser_drops"] += 1
             reason = item.get("reason")
-            if reason in PARSER_DROP_REASONS:
+            if isinstance(reason, str) and reason in PARSER_DROP_REASONS:
                 counts["parser_" + reason] += 1
         elif stage in {
             "self_critique",
