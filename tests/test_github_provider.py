@@ -1093,6 +1093,24 @@ class TestGetFileContent:
 
         assert result == file_text
 
+    @pytest.mark.asyncio
+    async def test_unavailable_large_content_is_not_an_empty_file(self):
+        from mira.exceptions import ProviderError
+
+        provider = GitHubProvider.__new__(GitHubProvider)
+        provider._token = "test-token"
+        calls = []
+
+        async def get(self, url, **kwargs):
+            calls.append(url)
+            return httpx.Response(
+                200, json={"encoding": "none", "content": ""}, request=httpx.Request("GET", url)
+            )
+
+        with patch.object(httpx.AsyncClient, "get", get), pytest.raises(ProviderError):
+            await provider.get_file_content(_make_pr_info(), "src/a#b%.py", "head")
+        assert calls[0].endswith("/src/a%23b%25.py")
+
 
 class TestGetThreadIdForComment:
     def _make_provider(self) -> GitHubProvider:
@@ -1348,6 +1366,7 @@ class TestGetPRDiff406Fallback:
         assert "+added" in result
         # Skipped file should NOT appear
         assert "src/binary.dat" not in result
+        assert [f.path for f in result.omitted] == ["src/binary.dat"]
 
         # Parseability check
         parsed = parse_diff(result)

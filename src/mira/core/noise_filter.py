@@ -98,6 +98,36 @@ def _deduplicate(
     return kept
 
 
+def consolidate_verified(comments: list[ReviewComment], *, group: bool) -> list[ReviewComment]:
+    """Preserve independently verified issues, including two on the same line.
+
+    Input is already ranked. Collapse repeated copies of the same claim at
+    the same location. Only combine separate locations when the caller
+    requests occurrence groups, retaining each location and its grade.
+    """
+    kept: list[ReviewComment] = []
+    seen: set[tuple[str, str, str, str, int, int]] = set()
+    primaries: dict[tuple[str, str, str], ReviewComment] = {}
+    for comment in comments:
+        claim = (comment.category, comment.title.strip(), comment.body.strip())
+        key = (*claim, comment.path, comment.line, comment.end_line or comment.line)
+        if key in seen:
+            continue
+        seen.add(key)
+        primary = primaries.setdefault(claim, comment)
+        if (
+            group
+            and primary is not comment
+            and all(
+                is_other_occurrence(member, comment) for member in (primary, *primary.occurrences)
+            )
+        ):
+            add_occurrence(primary, comment)
+        else:
+            kept.append(comment)
+    return kept
+
+
 def confidence_floor(config: FilterConfig, review_round: int = 1, category: str = "") -> float:
     """The confidence a finding needs to pass :func:`filter_noise` in this round."""
     floor = config.confidence_threshold
@@ -118,6 +148,7 @@ def filter_noise(
     *,
     group_findings: bool = False,
     apply_cap: bool = True,
+    deduplicate: bool = True,
 ) -> list[ReviewComment]:
     """Apply the full noise filtering pipeline.
 
@@ -153,7 +184,8 @@ def filter_noise(
     result = [c for c in comments if c.confidence >= _floor(c)]
     result = [c for c in result if c.severity >= min_severity]
     result.sort(key=lambda c: (c.severity, c.confidence), reverse=True)
-    result = _deduplicate(result, group=group_findings)
+    if deduplicate:
+        result = _deduplicate(result, group=group_findings)
     if not apply_cap:
         return result
 

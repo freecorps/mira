@@ -252,3 +252,56 @@ of two or three is within run-to-run noise; the Eco rows sit below the
 agentic pipeline on every run. `mira backtest --config A.yaml --config-b
 B.yaml` (with `review.pipeline: agentic` in one) runs the same comparison on
 merged diffs; see [backtest](backtest.md).
+
+## Focused evidence checks (opt-in)
+
+Set `review.focused_review: true` with `review.pipeline: staged` and
+`review.self_critique: true`. The default stays off for existing deployments.
+
+The first read gets 55% of the wall clock, leaving more room for fallback and
+verification. The review-tier critic uses the degraded reasoning setting.
+Each blocker gets its own check and needs a `proven` grade. Other model
+findings share checks in groups of at most four. The critic pool respects
+`max_concurrent_chunks`. Extra calls can raise costs on noisy changes.
+Grouping waits until after grading. Only identical claims (category, title
+and body) at the same location collapse. When grouping is enabled, copies at
+other locations remain as occurrences. Deterministic OSV matches bypass the critic.
+
+Decimal string indices are compared as integers, so two grades for `0`
+and `"0"` are ambiguous. A failed batch withholds only its own drafts.
+Unverified drafts from side passes remain in the audit, but only selected
+files can move from reviewed to skipped.
+
+If the critique budget has already expired, Mira records every pending
+model draft as unverified, including warnings. Only deterministic OSV
+matches bypass this check. The affected review cannot auto-approve.
+
+Missing, malformed or repeated grades and timed-out checks withhold the
+affected drafts, mark coverage incomplete and prevent automatic approval.
+A valid `plausible` grade can still support a warning under the configured
+confidence policy. The grades reflect a model's assessment of supplied
+evidence. They are not a guarantee that a bug reproduces.
+
+### Interpreting coverage
+
+A GitHub per-file fallback can list a path without a patch. The path still
+contributes evidence of existence unless it was removed. Eligible missing
+patches enter skipped coverage and suppress approval even if other parts
+succeed. Excluded files stay excluded. Files beyond the provider's list
+limit are unknown. A missing patch can also represent a binary file.
+
+A review can have several gaps at once. The summary preserves both
+verification and provider warnings. The [backtest report](backtest.md)
+counts files in failed parts separately from missing patches. Both can
+contribute to the skipped total, so these counters are not additive.
+
+### Trying the policy
+
+1. Plan an A/B replay with `mira backtest --repo owner/name --prs 12,14 --compare-focused`.
+   Check pricing and the selected PRs before adding `--confirm`.
+2. In **Review quality**, expand the run. Check same-commit matches, labelled
+   precision, partial reads, spend and latency. Inspect the actual claims on
+   changed lines before treating a match as a recovered bug.
+3. For a limited rollout, enable `review.focused_review` on staged reviews
+   with self-critique. Disable that flag to return to standard grading.
+   Coverage fixes for missing patches and thread checks apply in both modes.

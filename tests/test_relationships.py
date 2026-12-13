@@ -7,6 +7,7 @@ relationship resolution, repo grouping, and template integration.
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 from mira.index.relationships import RelationshipStore
 from mira.index.store import ExternalRef, FileSummary, IndexStore, SymbolInfo
@@ -40,6 +41,73 @@ def _make_store_with_refs(
         )
 
     return store
+
+
+def test_dashboard_cards_skip_file_walks_and_preserve_counts(tmp_path, monkeypatch):
+    from mira.dashboard.routers import core
+
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    repos = [
+        SimpleNamespace(owner="org", repo=name, platform="github")
+        for name in ("frontend", "backend", "worker")
+    ]
+    monkeypatch.setattr(core._api, "_app_db", SimpleNamespace(list_repos=lambda: repos))
+    refs = [
+        ExternalRef("a.py", "git_url", "github.com/org/backend"),
+        ExternalRef("b.py", "git_url", "github.com/org/backend"),
+        ExternalRef("b.py", "git_url", "github.com/org/worker"),
+    ]
+    source = _make_store_with_refs(tmp_path, "org", "frontend", refs)
+    source._conn.execute(
+        "INSERT INTO review_events (pr_number, duration_ms, comments_posted) VALUES (1, 800, 2)"
+    )
+    source._conn.commit()
+    source.close()
+    for target in ("backend", "worker"):
+        _make_store_with_refs(tmp_path, "org", target, []).close()
+    rs = RelationshipStore(str(tmp_path))
+    try:
+        rs.set_override("org/frontend", "org/worker", "denied")
+        rs.add_custom_edge("org/worker", "org/backend", "manual")
+        assert [(e.kind, len(e.refs)) for e in rs.resolve_edges()] == [
+            ("external_ref", 2),
+            ("custom", 0),
+        ]
+    finally:
+        rs.close()
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("unexpected per-file lookup or grouping")
+
+    for method in ("all_paths", "get_summary", "_load_external_refs"):
+        monkeypatch.setattr(IndexStore, method, unexpected)
+    full = core.get_org_stats()
+    assert (full.total_repos, full.total_files, full.total_edges, full.total_groups) == (3, 2, 2, 1)
+    assert full.review_stats.total_reviews == 1
+    assert full.review_stats.total_comments == 2
+    assert full.review_stats.avg_duration_ms == 800
+    calls = []
+    monkeypatch.setattr(IndexStore, "get_all_external_refs", unexpected)
+    monkeypatch.setattr(RelationshipStore, "group_repos", lambda *a, **kw: calls.append(1))
+    cards = core.get_org_stats(include_groups=False)
+    assert not calls
+    assert cards.total_groups is None
+    assert cards.model_dump(exclude={"total_groups"}) == full.model_dump(exclude={"total_groups"})
+
+
+def test_grouping_reads_only_summary_text_and_symbols_of_summarized_files(tmp_path):
+    store = _make_store_with_refs(tmp_path, "org", "billing", [])
+    for path, summary, name in [("a.py", "ledger", "settleInvoice"), ("b.py", "", "ignored")]:
+        store.upsert_summary(
+            FileSummary(path, "python", summary, symbols=[SymbolInfo(name, "function", "", "")])
+        )
+    store.close()
+    rs = RelationshipStore(str(tmp_path))
+    try:
+        assert rs._extract_repo_keywords() == {"org/billing": {"ledger", "settle", "invoice"}}
+    finally:
+        rs.close()
 
 
 # ─── TestExternalRefsStorage ──────────────────────────────────────────

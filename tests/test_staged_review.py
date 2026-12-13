@@ -835,3 +835,461 @@ async def test_lookups_cut_by_the_deadline_are_stopped_before_it_returns():
 
     await run_lookups(Slow(), [("read_file", {"path": "a"})], seconds=0.05)
     assert stopped.is_set()
+
+
+async def test_file_absence_is_checked_across_parts(monkeypatch):
+    import mira.core.engine as module
+    from mira.models import ReviewChunk
+
+    monkeypatch.setattr(
+        module, "chunk_files", lambda files, **kw: [ReviewChunk([f]) for f in files]
+    )
+    seen = []
+
+    async def answer(messages, tools, **kw):
+        seen.append(str(messages))
+        return json.dumps(
+            {
+                "comments": [
+                    {
+                        "path": "src/build.py",
+                        "line": 1,
+                        "title": "Bench entry point file does not exist",
+                        "body": "It bundles `src/runner.py`, but that file does not exist in the repository.",
+                        "confidence": 0.99,
+                        "severity": "blocker",
+                        "category": "bug",
+                    },
+                    {
+                        "path": "src/build.py",
+                        "line": 2,
+                        "title": "Wrong export",
+                        "body": "`src/runner.py` is missing a required export.",
+                        "confidence": 0.99,
+                        "severity": "warning",
+                        "category": "bug",
+                    },
+                ]
+            }
+        )
+
+    monkeypatch.setattr(module, "regenerate_summary", AsyncMock(side_effect=TimeoutError()))
+    config = _engine_config(system_pass=False, include_summary=True)
+    result = await ReviewEngine(config=config, llm=_model(answer)).review_diff(
+        _diff(["src/build.py", "src/runner.py"])
+    )
+    assert result.summary == "Review reported 1 finding(s)."
+    assert [c.title for c in result.comments] == ["Wrong export"]
+    assert any(a["stage"] == "contradicted" for a in result.audit)
+    assert all("src/runner.py" in m and "src/build.py" in m for m in seen)
+
+
+async def test_exact_paths_do_not_include_old_or_deleted_names():
+    from mira.core.file_evidence import changed_at_head, contradicted_path
+    from mira.models import FileChangeType, FileDiff, ReviewComment, Severity
+
+    present = changed_at_head(
+        [
+            FileDiff("new/file.py", FileChangeType.RENAMED, old_path="old/file.py"),
+            FileDiff("removed.py", FileChangeType.DELETED),
+        ]
+    )
+    assert present == {"new/file.py"}
+    for path in ("old/file.py", "removed.py", "new/File.py", "new/file.py"):
+        c = ReviewComment(
+            "x.py", 1, None, Severity.WARNING, "bug", "Broken import", f"`{path}` não existe.", 0.9
+        )
+        assert bool(contradicted_path(c, present)) == (path in present)
+
+
+@pytest.mark.parametrize(
+    "grade,expected,partial",
+    [
+        ("proven", True, False),
+        ("plausible", False, False),
+        ("unsupported", False, False),
+        ("missing", False, True),
+        ("duplicate", False, True),
+        ("failure", False, True),
+    ],
+)
+async def test_focused_blockers_require_an_unambiguous_grade(grade, expected, partial):
+    prompts = []
+
+    async def answer(messages, tools, **kw):
+        if tools[0]["function"]["name"] == "submit_critique":
+            prompts.append(str(messages))
+            if grade == "failure":
+                raise RuntimeError("provider unavailable")
+            v = {
+                "index": 0,
+                "evidence": "proven" if grade == "duplicate" else grade,
+                "reason": "guard at line 1",
+            }
+            return json.dumps(
+                {"verdicts": [] if grade == "missing" else [v, v] if grade == "duplicate" else [v]}
+            )
+        body = json.loads(review_json("Broken initialization"))
+        body["comments"][0].update(severity="blocker", confidence=0.99, existing_code="value_0 = 0")
+        return json.dumps(body)
+
+    cfg = _engine_config(self_critique=True, focused_review=True, system_pass=False)
+    result = await ReviewEngine(config=cfg, llm=_model(answer)).review_diff(_diff(["src/a.py"]))
+    assert len(prompts) == 1 and "short-circuit" in prompts[0]
+    assert bool(result.comments) is expected
+    assert bool(result.skipped_paths) is partial
+    assert result.reviewed_files == int(not partial)
+    assert any(e["stage"] == "unverified" for e in result.audit) is partial
+    if partial:
+        assert "Verification incomplete" in result.summary
+
+
+@pytest.fixture
+def expired_critic(monkeypatch):
+    import mira.core.engine as engine
+
+    original = ReviewBudget.left
+
+    def expired(self, fraction, now=None):
+        return 0 if fraction == engine.CRITIQUE_FRACTION else original(self, fraction, now)
+
+    monkeypatch.setattr(ReviewBudget, "left", expired)
+    critic = AsyncMock()
+    monkeypatch.setattr(engine, "self_critique", critic)
+    return critic
+
+
+async def test_expired_critic_withholds_warning_without_approving(expired_critic):
+    from mira.core.verdict import decide_verdict
+    from mira.models import PRInfo
+
+    async def answer(messages, tools, **kw):
+        body = json.loads(review_json("Unchecked warning"))
+        body["comments"][0].update(severity="warning", existing_code="value_0 = 0")
+        return json.dumps(body)
+
+    cfg = _engine_config(self_critique=True, focused_review=True, system_pass=False)
+    cfg.review.verdict.mode = "approve"
+    cfg.review.verdict.require_all_files_reviewed = False
+    pr = PRInfo(
+        "t", "", "main", "feature", "https://github.com/o/r/pull/1", 1, "o", "r", author="alice"
+    )
+    result = await ReviewEngine(config=cfg, llm=_model(answer)).review_diff(
+        _diff(["src/a.py", "src/b.py"])
+    )
+
+    expired_critic.assert_not_awaited()
+    assert not result.all_findings
+    assert result.skipped_paths == ["src/a.py"] and result.reviewed_paths == ["src/b.py"]
+    assert "Verification incomplete" in result.summary
+    assert decide_verdict(result, cfg, pr, "mira") is None
+    [entry] = [e for e in result.audit if e["stage"] == "unverified"]
+    assert entry["severity"] == "WARNING" and entry["path"] == "src/a.py"
+    assert entry["reason"] == "Critique budget exhausted before grading"
+
+
+async def test_expired_critic_withholds_blocker_and_preserves_selected_scope(
+    monkeypatch, expired_critic
+):
+    import mira.core.engine as engine
+    from mira.models import ReviewComment, Severity
+
+    side = ReviewComment(
+        "external.py",
+        1,
+        None,
+        Severity.BLOCKER,
+        "bug",
+        "Outside scope",
+        "Side draft",
+        0.99,
+        source_pass="security",
+    )
+    scanner = ReviewComment(
+        "src/a.py", 2, None, Severity.WARNING, "bug", "Scan", "Scanner", 0.99, source_pass="osv"
+    )
+    monkeypatch.setattr(engine, "security_review_pass", AsyncMock(return_value=[side, scanner]))
+
+    async def answer(messages, tools, **kw):
+        body = json.loads(review_json("In scope"))
+        body["comments"][0].update(severity="blocker", confidence=0.99, existing_code="value_0 = 0")
+        return json.dumps(body)
+
+    cfg = _engine_config(
+        self_critique=True, focused_review=True, security_pass=True, system_pass=False
+    )
+    result = await ReviewEngine(config=cfg, llm=_model(answer)).review_diff(
+        _diff(["src/a.py", "src/b.py"])
+    )
+    expired_critic.assert_not_awaited()
+    assert side.require_proven
+    assert result.comments == [scanner]
+    assert result.skipped_paths == ["src/a.py"] and result.reviewed_paths == ["src/b.py"]
+    assert result.reviewed_files == 1
+    assert {e["path"] for e in result.audit if e["stage"] == "unverified"} == {
+        "external.py",
+        "src/a.py",
+    }
+
+
+async def test_failed_critic_batch_leaves_sibling_batch_verified(monkeypatch):
+    import mira.core.engine as engine
+
+    async def grade(llm, comments, **kw):
+        [c] = comments
+        if c.title == "Failure":
+            raise RuntimeError("one batch failed")
+        c.critique_grade = "proven"
+        c.require_proven = False
+        return comments
+
+    monkeypatch.setattr(engine, "self_critique", grade)
+
+    async def answer(messages, tools, **kw):
+        body = json.loads(review_json("Failure", "Success"))
+        for c in body["comments"]:
+            c.update(severity="blocker", confidence=0.99, existing_code="value_0 = 0")
+        body["comments"][1]["path"] = "src/b.py"
+        return json.dumps(body)
+
+    cfg = _engine_config(self_critique=True, focused_review=True, system_pass=False)
+    result = await ReviewEngine(config=cfg, llm=_model(answer)).review_diff(
+        _diff(["src/a.py", "src/b.py"])
+    )
+    assert [c.title for c in result.comments] == ["Success"]
+    assert result.skipped_paths == ["src/a.py"]
+    assert any(
+        e["stage"] == "stage_left_out" and e["what"] == "Self-critique batch" for e in result.audit
+    )
+    assert not any(e["stage"] == "chunk_failed" for e in result.audit)
+
+
+@pytest.mark.parametrize("group", [True, False])
+async def test_focused_distinct_claims_survive_and_exact_copies_collapse(group):
+    async def answer(messages, tools, **kw):
+        if tools[0]["function"]["name"] == "submit_critique":
+            return json.dumps(
+                {"verdicts": [{"index": "0", "evidence": "proven", "reason": "line one"}]}
+            )
+        body = json.loads(review_json("Claim A", "Claim B", "Claim B", "Claim B"))
+        for c in body["comments"]:
+            c.update(severity="blocker", confidence=0.99, existing_code="value_0 = 0")
+        body["comments"][-1]["path"] = "src/b.py"
+        return json.dumps(body)
+
+    cfg = _engine_config(
+        self_critique=True, focused_review=True, system_pass=False, group_findings=group
+    )
+    result = await ReviewEngine(config=cfg, llm=_model(answer)).review_diff(
+        _diff(["src/a.py", "src/b.py"])
+    )
+    assert len(result.comments) == (2 if group else 3)
+    locations = [
+        (member.title, member.path) for c in result.comments for member in (c, *c.occurrences)
+    ]
+    assert sorted(locations) == [
+        ("Claim A", "src/a.py"),
+        ("Claim B", "src/a.py"),
+        ("Claim B", "src/b.py"),
+    ]
+    assert not result.skipped_paths
+    assert sum(e["stage"] == "noise_filter" for e in result.audit) == 1
+
+
+async def test_focused_grade_before_duplicate_filter():
+    calls = []
+
+    async def answer(messages, tools, **kw):
+        if tools[0]["function"]["name"] == "submit_critique":
+            calls.append(str(messages))
+            grade = "proven" if "Real bug" in str(messages) else "unsupported"
+            return json.dumps(
+                {"verdicts": [{"index": 0, "evidence": grade, "reason": "expression on line 1"}]}
+            )
+        body = json.loads(review_json("False alarm", "Real bug"))
+        for c in body["comments"]:
+            c.update(severity="blocker", confidence=0.99, existing_code="value_0 = 0")
+        return json.dumps(body)
+
+    cfg = _engine_config(self_critique=True, focused_review=True, system_pass=False)
+    result = await ReviewEngine(config=cfg, llm=_model(answer)).review_diff(_diff(["src/a.py"]))
+    assert len(calls) == 2
+    assert [c.title for c in result.comments] == ["Real bug"]
+
+
+def test_questions_track_new_line_numbers_without_copying_source():
+    from mira.core.diff_parser import parse_diff
+    from mira.core.review_questions import review_questions
+
+    [file] = parse_diff(
+        "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n"
+        "@@ -1,2 +40,3 @@\n-release()\n context\n+await gather(secret_input)\n+retry()\n"
+    ).files
+    questions = review_questions([file])
+    assert "a.py:41" in questions and "a.py:42" in questions
+    assert "secret_input" not in questions and "acquired resource" not in questions
+    assert review_questions([_diff_file("b.py", 1, ["mycache = 1"])]) == ""
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "# type: ignore",
+        "def gather(items):",
+        "// retry on timeout",
+        "value = type(x)",
+        "x: type",
+        "gather_metrics()",
+    ],
+)
+def test_no_contract_or_task_question_for_incidental_tokens(code):
+    from mira.core.review_questions import review_questions
+
+    assert review_questions([_diff_file("a.py", 1, [code])]) == ""
+
+
+@pytest.mark.parametrize(
+    ("path", "line"),
+    [
+        ("a.py", "async def spawn(items):"),
+        ("a.py", "def gather (items):"),
+        ("a.go", "func spawn(data int) {"),
+        ("a.go", "func (s Server) gather() {"),
+        ("a.go", "type Foo int"),
+        ("a.go", "type Handler func(int) error"),
+        ("a.ts", "export async function spawn(items) {"),
+        ("a.js", "function gather(items) {"),
+        ("a.js", "function*spawn(items) {"),
+        ("a.rs", "pub async fn spawn(items: &str) {"),
+        ("a.py", "value = 1  # retry on timeout"),
+        ("a.go", "n := 2 // spawn()"),
+        ("a.ts", "let x = 1 /* gather() */"),
+        ("a.sql", "SELECT 1 -- retry on timeout"),
+        ("a.php", "$x = 1; # retry on timeout"),
+        ("a.php", "$x = 1; // retry on timeout"),
+        ("a.pl", "my $x = 1; # retry on timeout"),
+        ("a.pm", "my $n = $#items; # spawn()"),
+        ("a.sh", "x=1 # retry on timeout"),
+        ("a.tf", "count = 1 # retry on timeout"),
+        ("a.js", 'const text = "spawn()";'),
+    ],
+)
+def test_question_anchors_ignore_declarations_and_trailing_comments(path, line):
+    from mira.core.review_questions import review_questions
+
+    assert not review_questions([_diff_file(path, 1, [line])])
+
+
+@pytest.mark.parametrize(
+    ("path", "line"),
+    [
+        ("a.py", "async def spawn(): return await gather(tasks)"),
+        ("a.py", "n = count // 2 + spawn() # retry"),
+        ("a.ts", 'const url = "https://example.com"; spawn(); // retry'),
+        ("a.go", "func gather() { spawn() }"),
+        ("a.php", '$url = "https://site/#retry"; spawn(); # retry'),
+        ("a.php", "$x = 1; /* retry */ spawn();"),
+        ("a.pl", "my $n = $#items; spawn($x); # retry"),
+        ("a.pm", 'my $tag = "#retry"; spawn($items[$#items]); # retry'),
+        ("a.rs", "/* retry */ spawn(work);"),
+        ("a.py", "x = '# retry'; await asyncio.gather(*tasks)"),
+    ],
+)
+def test_question_anchors_keep_real_calls_on_mixed_lines(path, line):
+    from mira.core.review_questions import review_questions
+
+    questions = review_questions([_diff_file(path, 17, [line])])
+    assert f"{path}:17" in questions and "awaits every sibling" in questions
+    assert "timed-out attempt" not in questions
+
+
+def test_questions_bounded_and_prioritize_lifecycle_across_files():
+    from mira.core.review_questions import review_questions
+
+    files = [
+        _diff_file("a.py", 1, ["close()", "cache()", "schema()", "rollback()", "retry()"]),
+        _diff_file("b.py", 3, ["task.cancel()", "task.cancel()"]),
+    ]
+    questions = review_questions(files)
+    assert questions.count("\n- ") == 4
+    assert questions.count("b.py:") == 1 and "b.py:3" in questions
+    assert "a.py:1" in questions and "a.py:2" in questions and "a.py:3" in questions
+    assert "a.py:4" not in questions and "a.py:5" not in questions
+    files[0].path = "a\nb.py"
+    assert review_questions(files[:1]) == ""
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_directed_questions_are_part_of_the_first_read_only_when_enabled(enabled):
+    prompts = []
+
+    async def answer(messages, tools, **kw):
+        prompts.append(str(messages))
+        return review_json()
+
+    cfg = _engine_config(self_critique=True, focused_review=enabled, system_pass=False)
+    diff = _diff(["src/a.py"]).replace("value_0 = 0", "task.cancel()")
+    await ReviewEngine(config=cfg, llm=_model(answer)).review_diff(diff)
+    assert len(prompts) == 1
+    assert ("awaits every sibling" in prompts[0]) is enabled
+
+
+@pytest.mark.parametrize("has_patch", [True, False])
+async def test_omitted_patches_are_counted_even_when_no_hunks_survive(has_patch):
+    from mira.models import FileChangeType, FileDiff, PartialDiff
+
+    cfg = _engine_config(system_pass=False)
+    cfg.filter.exclude_patterns = ["*.log"]
+    files = tuple(FileDiff(p, FileChangeType.ADDED) for p in ["src/missing.py", "hidden.log"])
+    diff = PartialDiff(_diff(["src/a.py"]) if has_patch else "", files)
+
+    async def answer(messages, tools, **kw):
+        return review_json()
+
+    result = await ReviewEngine(config=cfg, llm=_model(answer)).review_diff(diff)
+    assert result.skipped_paths == ["src/missing.py"]
+    assert len(result.total_paths) == 1 + int(has_patch)
+    assert result.reviewed_files == int(has_patch)
+    assert "omitted patches" in result.summary
+    assert bool(result.skipped_reason) is not has_patch
+    assert {"stage": "missing_patch", "path": "src/missing.py"} in result.audit
+
+
+def test_focused_checks_skip_runtime_type_calls_and_preserve_cleanup():
+    from mira.core.review_questions import review_questions
+
+    assert review_questions([_diff_file("app.py", 1, ["result = type(x)"])]) == ""
+    for path, declaration in [
+        ("app.ts", "type Item = string"),
+        ("app.ts", "type Box<T> = {value:T}"),
+        ("app.go", "type Item struct {"),
+        ("app.go", "type Box[T any] struct {"),
+        ("app.go", "type Handler = func(int) error"),
+    ]:
+        assert "producer" in review_questions([_diff_file(path, 1, [declaration])])
+    assert not review_questions([_diff_file("app.py", 1, ["# gather data and spawn another job"])])
+    questions = review_questions(
+        [_diff_file("app.py", 1, ["cache()", "schema()", "rollback()", "retry()", "release()"])]
+    )
+    assert "acquired resource" in questions
+
+
+async def test_omitted_patches_preserve_an_incomplete_verification_notice_without_comments():
+    from mira.models import FileChangeType, FileDiff, PartialDiff
+
+    async def answer(messages, tools, **kw):
+        if tools[0]["function"]["name"] == "submit_critique":
+            return '{"verdicts":[]}'
+        return review_json("Suspect value").replace("x = 1", "value_0 = 0")
+
+    cfg = _engine_config(system_pass=False, focused_review=True, self_critique=True)
+    diff = PartialDiff(_diff(["src/a.py"]), (FileDiff("src/b.py", FileChangeType.ADDED),))
+    result = await ReviewEngine(config=cfg, llm=_model(answer)).review_diff(diff)
+    assert not result.comments
+    assert "omitted patches" in result.summary and "Verification incomplete" in result.summary
+    assert "No issues found" not in result.summary
+    # The first file was read but its draft was never graded. Only the second
+    # file was omitted by the provider.
+    assert any(e.get("path") == "src/a.py" and e["stage"] == "unverified" for e in result.audit)
+    assert {"stage": "missing_patch", "path": "src/b.py"} in result.audit
+    assert result.skipped_paths == ["src/a.py", "src/b.py"]

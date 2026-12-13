@@ -106,6 +106,85 @@ async def test_reads_pass_through_and_unknown_methods_fail_closed() -> None:
 # ─────────────────────────────────────────────────────────── line helpers ──
 
 
+@pytest.mark.parametrize("legacy_metadata", [False, True])
+def test_result_metadata_survives_interruption_and_old_rows_still_load(legacy_metadata):
+    from mira.quality.models import BacktestRun, PRBacktest
+
+    run = BacktestRun(
+        id="interrupted", platform="github", owner="acme", repo="app", variants={"A": "default"}
+    )
+    if legacy_metadata:
+        run.params["_diagnostics"] = {"A:1": ["old123", {"degraded": 2}]}
+    result = PRBacktest("A", 1, head_sha="abc123", diagnostics={"degraded": 1})
+    with open_quality_store("acme", "app") as store:
+        store.save_backtest_run(run)
+        store.save_backtest_result(run.id, result)
+        # No worker has assembled the run's final result list yet.
+        store.save_backtest_run(run)
+        [row] = store.get_backtest_run(run.id)["results"]
+        assert row["head_sha"] == "abc123" and row["diagnostics"] == result.diagnostics
+        store._exec(
+            "UPDATE quality_backtest_results SET findings_json = ? WHERE run_id = ?", ("[]", run.id)
+        )
+        detail = store.get_backtest_run(run.id)
+        [legacy] = detail["results"]
+        assert "_diagnostics" not in detail["params"]
+        assert legacy["head_sha"] == ("old123" if legacy_metadata else "")
+        assert legacy["diagnostics"] == ({"degraded": 2} if legacy_metadata else {})
+
+
+def test_presentation_does_not_hide_detected_locations():
+    from mira.quality.backtest import review_diagnostics
+
+    shown = _comment("a.py", 10)
+    shown.occurrences = [_comment("b.py", 20)]
+    result = ReviewResult(
+        comments=[shown],
+        overflow_comments=[_comment("c.py", 30)],
+        audit=[
+            {"stage": "failed_part_files", "count": 2},
+            {"stage": "failed_part_files", "count": 1},
+            {"stage": "missing_patch", "path": "sensitive"},
+            {"stage": "parser_drop", "reason": ["sensitive"]},
+            {"stage": "staged_part", "chunk": 1, "degraded": True, "lookups": ["sensitive"]},
+            {"stage": "staged_part", "chunk": "system", "degraded": True},
+            {"stage": "stage_left_out", "what": "Self-critique batch", "error": "sensitive"},
+        ],
+    )
+    signals = [Signal(SIGNAL_FIX_COMMIT, p, n, n) for p, n in [("b.py", 20), ("c.py", 30)]]
+    assert score_findings(result.comments, signals)[1].positives_caught == 0
+    counts = review_diagnostics(result, signals, 0)
+    assert counts["detected_signals"] == counts["total_signals"] == 2
+    assert counts["grouped"] == counts["overflow"] == 1
+    assert counts["failed_part_files"] == 3 and counts["missing_patch"] == 1
+    assert counts["parser_drops"] == 1
+    assert counts["parts"] == counts["degraded"] == counts["critique_timeouts_or_errors"] == 1
+    assert counts["system_passes"] == 1 and counts["degraded_system"] == 1
+    assert "sensitive" not in str(counts)
+
+
+def test_parser_discard_reasons_exclude_generated_text():
+    from mira.llm.response_parser import LLMReviewResponse, convert_to_review_comments
+
+    audit = []
+    response = LLMReviewResponse.model_validate(
+        {
+            "comments": [
+                {"path": "sensitive", "line": 1},
+                {"path": "a", "line": 0},
+                {"path": "a", "line": 2, "suggestion": "sensitive"},
+            ]
+        }
+    )
+    assert convert_to_review_comments(response, {"a"}, audit=audit) == []
+    assert [row["reason"] for row in audit] == [
+        "outside_part",
+        "invalid_line",
+        "missing_explanation",
+    ]
+    assert "sensitive" not in str(audit)
+
+
 def test_changed_lines_reports_both_sides_and_insertion_points() -> None:
     diff = (
         "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n"
@@ -260,6 +339,10 @@ async def test_end_to_end_replay_scores_and_never_writes(
         stored = store.get_backtest_run(run.id)
         assert stored is not None and stored["status"] == "completed"
         assert stored["results"][0]["score"]["tp"] == result.score.tp
+        assert stored["results"][0]["head_sha"] == result.head_sha
+        assert stored["results"][0]["diagnostics"]["detected_signals"] == 2
+        assert stored["summaries"][0]["diagnostics"] == result.diagnostics
+        assert "_diagnostics" not in stored["params"]
         assert store.list_backtest_runs()[0]["id"] == run.id
 
     markdown = render_markdown(run)
@@ -645,3 +728,109 @@ async def test_concurrent_workers_reserve_spend_before_reviewing() -> None:
     run = await runner.run(plan)
     assert len(started) == 1
     assert run.status == "stopped"
+
+
+def test_focused_variants_hold_the_model_and_settings_constant():
+    from mira.quality.backtest import estimate_review_cost, focused_variants
+
+    config = MiraConfig()
+    config.review.self_critique = False
+    config.review.focused_review = True
+    a, b = focused_variants(config)
+    assert a.config.review.pipeline == b.config.review.pipeline == "staged"
+    assert a.config.review.self_critique and b.config.review.self_critique
+    assert not a.config.review.focused_review and b.config.review.focused_review
+    assert estimate_review_cost(8000, b.config) > estimate_review_cost(8000, a.config)
+    b.config.review.focused_review = False
+    assert a.config == b.config
+    assert config.review.focused_review and not config.review.self_critique
+
+
+def test_compare_focused_cli_plans_both_arms_without_model_calls(monkeypatch):
+    from mira.cli import main
+
+    provider = _ab_provider()
+    monkeypatch.setattr("mira.quality.cli._provider", lambda platform, token: provider)
+    args = [
+        "backtest",
+        "--repo",
+        "acme/app",
+        "--prs",
+        "1",
+        "--token",
+        "t",
+        "--compare-focused",
+        "--no-save",
+    ]
+    result = CliRunner().invoke(main, args)
+    assert result.exit_code == 0, result.output
+    assert "standard" in result.output and "focused" in result.output
+    assert "2 configuration(s)" in result.output and not provider.writes
+    conflict = CliRunner().invoke(main, [*args, "--compare-passes"])
+    assert conflict.exit_code == 2 and "cannot be combined" in conflict.output
+
+
+def test_legacy_markdown_omits_empty_coverage():
+    from mira.quality.models import BacktestRun
+    from mira.quality.report import render_markdown
+
+    run = BacktestRun(id="old", platform="github", owner="org", repo="repo", variants={"A": "old"})
+    assert "Coverage and presentation" not in render_markdown(run)
+
+
+def test_paired_report_requires_identical_revision_and_labels_and_preserves_partial_reads():
+    from mira.quality.models import BacktestRun, PRBacktest, Signal
+
+    run = BacktestRun(
+        id="paired",
+        platform="github",
+        owner="acme",
+        repo="app",
+        variants={"A": "standard", "B": "focused"},
+    )
+    for number in range(1, 8):
+        a, b = [
+            PRBacktest(
+                variant=v,
+                pr_number=number,
+                head_sha="sha",
+                cost_usd=0.1,
+                signals=[Signal("human", "file.py", 1, 1)],
+                diagnostics={"total_signals": 1, "detected_signals": int(v == "B")},
+            )
+            for v in ("A", "B")
+        ]
+        if number == 1:
+            b.diagnostics["unverified"] = 1
+        elif number == 2:
+            b.head_sha = "other"
+        elif number == 3:
+            b.signals[0].path = "another.py"
+        elif number == 4:
+            a.error = "timeout"
+        elif number == 5:
+            a.skipped_reason = "budget"
+        elif number == 6:
+            a.head_sha = b.head_sha = ""
+        run.results.append(a)
+        if number != 7:
+            run.results.append(b)
+    expected = {
+        "prs": 1,
+        "excluded": 6,
+        "matched_a": 0,
+        "matched_b": 1,
+        "signals": 1,
+        "cost_a": 0.1,
+        "cost_b": 0.1,
+        "more": 1,
+        "fewer": 0,
+    }
+    assert run.paired_summary() == expected
+    assert json.loads(render_json(run))["paired"] == expected
+    assert "1 paired PRs, 6 excluded" in render_markdown(run)
+    with open_quality_store("acme", "app") as store:
+        store.save_backtest_run(run)
+        for row in run.results:
+            store.save_backtest_result(run.id, row)
+        assert store.get_backtest_run(run.id)["paired"] == expected

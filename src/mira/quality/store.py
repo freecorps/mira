@@ -384,7 +384,15 @@ class QualityStore:
                 result.error,
                 result.skipped_reason,
                 int(result.blocked_writes),
-                _dumps([f.to_dict() for f in result.findings]),
+                # A worker can stop after this insert, before saving run totals.
+                # Persist the snapshot and its findings in the same statement.
+                _dumps(
+                    {
+                        "findings": [f.to_dict() for f in result.findings],
+                        "head_sha": result.head_sha,
+                        "diagnostics": result.diagnostics,
+                    }
+                ),
                 _dumps([s.to_dict() for s in result.signals]),
                 time.time(),
             ),
@@ -421,6 +429,7 @@ class QualityStore:
     @staticmethod
     def _run_listing(run: BacktestRun) -> dict[str, Any]:
         params = dict(run.params)
+        params.pop("_diagnostics", None)
         summaries = params.pop("_summaries", [])
         total = params.pop("_total_cost_usd", 0.0)
         return {
@@ -447,18 +456,33 @@ class QualityStore:
         )
         if not rows:
             return None
-        listing = self._run_listing(self._run_from_row(rows[0]))
+        run = self._run_from_row(rows[0])
+        listing = self._run_listing(run)
+        diagnostics = run.params.get("_diagnostics", {})
         result_rows = self._query(
             f"SELECT {_RESULT_COLUMNS} FROM quality_backtest_results WHERE run_id = ?{clause} "
             "ORDER BY pr_number DESC, variant ASC",
             (run_id, *params),
         )
-        listing["results"] = [self._result_from_row(r).to_dict() for r in result_rows]
+        results = []
+        for row in result_rows:
+            result = self._result_from_row(row)
+            key = f"{result.variant}:{result.pr_number}"
+            if key in diagnostics and not result.head_sha and not result.diagnostics:
+                result.head_sha, result.diagnostics = diagnostics[key]
+            run.results.append(result)
+            results.append(result.to_dict())
+        listing["paired"] = run.paired_summary()
+        listing["results"] = results
         return listing
 
     @staticmethod
     def _result_from_row(row: tuple) -> PRBacktest:
-        findings = [ScoredFinding(**item) for item in _loads(row[18], []) if isinstance(item, dict)]
+        payload = _loads(row[18], [])
+        # Older rows hold a bare list. Some runs kept diagnostics in params.
+        meta = payload if isinstance(payload, dict) else {}
+        items = meta.get("findings", []) if isinstance(payload, dict) else payload
+        findings = [ScoredFinding(**item) for item in items if isinstance(item, dict)]
         signals = [Signal(**item) for item in _loads(row[19], []) if isinstance(item, dict)]
         return PRBacktest(
             variant=str(row[0] or "A"),
@@ -467,6 +491,8 @@ class QualityStore:
             pr_url=str(row[3] or ""),
             merged_at=float(row[4] or 0.0),
             findings=findings,
+            head_sha=meta.get("head_sha", ""),
+            diagnostics=meta.get("diagnostics", {}),
             signals=signals,
             score=Score(
                 findings=int(row[5] or 0),

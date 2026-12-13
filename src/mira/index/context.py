@@ -42,7 +42,10 @@ class ProviderSourceFetcher:
         self._provider = provider
         self._pr_info = pr_info
         self._ref = ref
-        self._cache: dict[str, str | None] = {}
+        self._cache: dict[str, str] = {}
+        # One immediate retry for a transient failure. Repeated misses at
+        # this revision share a short cooldown, never evidence of absence.
+        self._failures: dict[str, float] = {}
         # Reads in flight, so readers that ask for the same file at the same
         # time — dependency discovery and code context do, on every changed
         # file — share one request instead of racing two.
@@ -51,6 +54,8 @@ class ProviderSourceFetcher:
     async def fetch(self, path: str) -> str | None:
         if path in self._cache:
             return self._cache[path]
+        if time.monotonic() < self._failures.get(path, 0):
+            return None
         pending = self._pending.get(path)
         if pending is not None:
             return await asyncio.shield(pending)
@@ -58,14 +63,18 @@ class ProviderSourceFetcher:
         self._pending[path] = future
         try:
             content = await self._provider.get_file_content(self._pr_info, path, self._ref)
-            self._cache[path] = content if content else None
+            if isinstance(content, str):
+                self._cache[path] = content
         except Exception as exc:
             logger.debug("Failed to fetch source for %s: %s", path, exc)
-            self._cache[path] = None
         finally:
             self._pending.pop(path, None)
             future.set_result(self._cache.get(path))
-        return self._cache[path]
+        if path in self._cache:
+            self._failures.pop(path, None)
+        else:
+            self._failures[path] = time.monotonic() + 30 if path in self._failures else 0
+        return self._cache.get(path)
 
 
 # Repositories whose archive could not be had (too big, refused, too slow),
@@ -311,6 +320,13 @@ class SnapshotSourceFetcher:
                     return None
             # In the commit but held back (size, vendored, binary). The API
             # still answers for a text file that was only too big to keep.
+        return await self._api.fetch(path)
+
+    async def fetch_exact(self, path: str) -> str | None:
+        """An explicit lookup can recover a path omitted by both archive and tree."""
+        snap = await self._for_read()
+        if snap is not None and path in snap.files:
+            return snap.files[path]
         return await self._api.fetch(path)
 
     async def _platform_paths(self) -> set[str] | None:

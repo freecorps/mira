@@ -880,6 +880,8 @@ class ReviewConfig(BaseModel):
     # dropped 74 findings in a week — 50 graded "plausible" because the code
     # that settled them was in another file.
     critique_model: Literal["review", "indexing"] = "review"
+    # With staged self-critique, isolate blockers and require explicit evidence.
+    focused_review: bool = False
 
     # Post one comment per root cause: a finding repeated at other locations
     # (same category, near-identical title and body) is posted once, at its

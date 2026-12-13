@@ -141,6 +141,8 @@ class PRBacktest:
     # non-zero value is a bug worth reporting, not a thing that happened.
     blocked_writes: int = 0
     skipped_reason: str = ""
+    head_sha: str = ""
+    diagnostics: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -159,6 +161,8 @@ class PRBacktest:
             "error": self.error,
             "blocked_writes": self.blocked_writes,
             "skipped_reason": self.skipped_reason,
+            "head_sha": self.head_sha,
+            "diagnostics": dict(self.diagnostics),
         }
 
 
@@ -176,6 +180,7 @@ class VariantSummary:
     completion_tokens: int = 0
     cost_usd: float = 0.0
     latency_ms_total: int = 0
+    diagnostics: dict[str, int] = field(default_factory=dict)
 
     @property
     def mean_latency_ms(self) -> int:
@@ -194,6 +199,7 @@ class VariantSummary:
             "completion_tokens": self.completion_tokens,
             "cost_usd": round(self.cost_usd, 6),
             "mean_latency_ms": self.mean_latency_ms,
+            "diagnostics": dict(self.diagnostics),
         }
 
 
@@ -215,6 +221,63 @@ class BacktestRun:
     results: list[PRBacktest] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
+    def paired_summary(self) -> dict[str, int | float] | None:
+        """Compare only successful replays of the same revision with identical labels.
+
+        Keep degraded and partially verified reads in the sample. Excluding them
+        would reward the policy that withholds more findings under pressure.
+        """
+        if not {"A", "B"}.issubset(self.variants):
+            return None
+        pairs: dict[int, dict[str, PRBacktest]] = {}
+        for row in self.results:
+            if row.variant in ("A", "B"):
+                pairs.setdefault(row.pr_number, {})[row.variant] = row
+        count = signals = matched_a = matched_b = more = fewer = 0
+        cost_a = cost_b = 0.0
+        for pair in pairs.values():
+            a, b = pair.get("A"), pair.get("B")
+            if (
+                not a
+                or not b
+                or not a.head_sha
+                or a.head_sha != b.head_sha
+                or a.signals != b.signals
+            ):
+                continue
+            if any(
+                r.error
+                or r.skipped_reason
+                or r.blocked_writes
+                or "detected_signals" not in r.diagnostics
+                or "total_signals" not in r.diagnostics
+                for r in (a, b)
+            ):
+                continue
+            if a.diagnostics["total_signals"] != b.diagnostics["total_signals"]:
+                continue
+            count += 1
+            signals += a.diagnostics["total_signals"]
+            first = a.diagnostics["detected_signals"]
+            second = b.diagnostics["detected_signals"]
+            matched_a += first
+            matched_b += second
+            more += int(second > first)
+            fewer += int(second < first)
+            cost_a += a.cost_usd
+            cost_b += b.cost_usd
+        return {
+            "prs": count,
+            "excluded": len(pairs) - count,
+            "signals": signals,
+            "matched_a": matched_a,
+            "matched_b": matched_b,
+            "more": more,
+            "fewer": fewer,
+            "cost_a": round(cost_a, 6),
+            "cost_b": round(cost_b, 6),
+        }
+
     def summaries(self) -> list[VariantSummary]:
         out: dict[str, VariantSummary] = {
             name: VariantSummary(variant=name, config_label=label)
@@ -229,6 +292,8 @@ class BacktestRun:
             if result.score.has_ground_truth:
                 summary.prs_with_ground_truth += 1
             summary.score.add(result.score)
+            for key, value in result.diagnostics.items():
+                summary.diagnostics[key] = summary.diagnostics.get(key, 0) + value
             summary.prompt_tokens += result.prompt_tokens
             summary.completion_tokens += result.completion_tokens
             summary.cost_usd += result.cost_usd
@@ -253,6 +318,7 @@ class BacktestRun:
             "estimated_cost_usd": round(self.estimated_cost_usd, 6),
             "total_cost_usd": round(self.total_cost_usd, 6),
             "summaries": [s.to_dict() for s in self.summaries()],
+            "paired": self.paired_summary(),
             "notes": list(self.notes),
         }
         if include_results:

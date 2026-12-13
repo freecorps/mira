@@ -214,9 +214,9 @@ async def _recheck_finding(
     except Exception as exc:
         logger.warning("Finding recheck failed: %s", exc)
         return None, ""
-    if "resolved" not in data:
+    if not isinstance(data, dict) or not isinstance(data.get("resolved"), bool):
         return None, ""
-    return bool(data.get("resolved")), str(data.get("reply", "")).strip()
+    return data["resolved"], str(data.get("reply", "")).strip()
 
 
 def _open_store(owner: str, repo: str, platform: str = "github") -> IndexStore:

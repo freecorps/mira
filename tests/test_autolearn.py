@@ -163,13 +163,13 @@ async def test_a_reply_pointing_at_the_fix_never_becomes_a_false_positive(
         llm,
     )
 
-    assert "falso positivo" in reply and "corrigido" in reply
+    assert "não criei regra" in reply.lower()
     store = IndexStore.open("acme", "app")
     assert store.list_learning_candidates() == []
     assert store.list_learned_rules() == []
-    assert store.get_review_finding(finding.id).state == "fixed"  # type: ignore[union-attr]
+    assert store.get_review_finding(finding.id).state == "open"  # type: ignore[union-attr]
     kinds = {event.kind for event in store.list_feedback_v2(finding_id=finding.id)}
-    assert "fixed" in kinds
+    assert "fixed" not in kinds
     store.close()
 
 
@@ -504,3 +504,46 @@ def test_only_a_hunk_near_the_line_is_shown() -> None:
     )
     assert asyncio.run(_pr_hunk(provider, MagicMock(), "src/app.py", 400)) == ""
     assert "+b" in asyncio.run(_pr_hunk(provider, MagicMock(), "src/app.py", 5))
+
+
+@pytest.mark.asyncio
+async def test_unavailable_compare_cannot_teach_a_rule_or_close_a_thread(tmp_path, monkeypatch):
+    pr_info, finding, provider = _setup(
+        tmp_path, monkeypatch, "00000000-0000-4000-8000-0000000000e3", head_sha="head456"
+    )
+    provider.get_compare_diff = AsyncMock(return_value="")
+    await _reply(
+        provider,
+        pr_info,
+        "This was never a problem.",
+        4321,
+        finding,
+        _llm(_DISAGREE, _PREMISE_WRONG),
+    )
+    store = IndexStore.open("acme", "app")
+    try:
+        assert not store.list_learned_rules()
+        assert store.get_review_finding(finding.id).state == "open"
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_unclear_without_a_history_veto_does_not_close_or_learn(tmp_path, monkeypatch):
+    pr_info, finding, provider = _setup(
+        tmp_path, monkeypatch, "00000000-0000-4000-8000-0000000000e4"
+    )
+    await _reply(
+        provider,
+        pr_info,
+        "I disagree.",
+        4322,
+        finding,
+        _llm(_DISAGREE, {"verdict": "unclear", "reply": "Need more context."}),
+    )
+    store = IndexStore.open("acme", "app")
+    try:
+        assert not store.list_learned_rules()
+        assert store.get_review_finding(finding.id).state == "open"
+    finally:
+        store.close()

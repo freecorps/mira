@@ -112,19 +112,22 @@ def looks_portuguese(text: str) -> bool:
     return len(_PT_HINT_RE.findall(text or "")) >= 2
 
 
-def region_changed_in_diff(diff_text: str, finding: ReviewFinding) -> tuple[bool, str]:
+def region_changed_in_diff(diff_text: str, finding: ReviewFinding) -> tuple[bool | None, str]:
     """Whether a diff from the finding's commit touches the lines around it.
 
     The finding's line numbers are positions at its own commit, which is the
     *source* side of a diff that starts there. Returns the file's diff text so
-    the judge can read what changed.
+    the judge can read what changed. An empty or unparseable comparison
+    returns None because providers also use empty text for unavailable history.
     """
     from mira.core.diff_parser import parse_diff
 
     try:
         patch = parse_diff(diff_text)
     except Exception:
-        return False, ""
+        return None, ""
+    if not patch.files:
+        return None, ""
     start = max(1, (finding.start_line or 1) - REGION_WINDOW)
     end = max(finding.end_line or 0, finding.start_line or 0) + REGION_WINDOW
     for file in patch.files:
@@ -154,7 +157,7 @@ async def region_changed(
     except Exception as exc:
         logger.debug("Compare diff for learning guard failed: %s", exc)
         return None, ""
-    if not isinstance(diff_text, str):
+    if not isinstance(diff_text, str) or not diff_text.strip():
         return None, ""
     return region_changed_in_diff(diff_text, finding)
 
@@ -403,6 +406,9 @@ async def learn_from_pushback(
         elif finding.state in {"fixed", "resolved"} or prior_fix_dispute(events, event_id):
             veto = "the thread was about whether a fix landed"
 
+        elif changed is None:
+            veto = "the original revision could not be compared"
+
         data = await judge_pushback(
             llm,
             finding=finding,
@@ -418,10 +424,11 @@ async def learn_from_pushback(
         reply = str(data.get("reply") or "").strip()
         reason = str(data.get("reason") or "").strip()
         if verdict == "premise_wrong" and veto:
-            verdict = "fixed" if (changed or fix_claimed(human_reply)) else "unclear"
+            # A learning veto proves neither the fix nor a false positive.
+            verdict = "unclear"
             reason = veto
             reply = ""
-        finding_state = "fixed" if verdict == "fixed" else "dismissed"
+        finding_state = {"fixed": "fixed", "unclear": "open"}.get(verdict, "dismissed")
 
         if verdict != "premise_wrong":
             return LearningOutcome(

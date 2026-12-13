@@ -69,6 +69,50 @@ def render_markdown(run: BacktestRun) -> str:
     summaries = run.summaries()
     lines.extend(_summary_row(s) for s in summaries)
 
+    if any(s.diagnostics for s in summaries):
+        lines += [
+            "",
+            "## Coverage and presentation",
+            "",
+            "Counts are totals per variant. Matches use line proximity. Locations include grouped and overflow findings. "
+            "Skipped files can include missing patches and failed reads. These counts overlap.",
+            "",
+            "| Variant | Matched signals (all locations) | Locations | Overflow | Grouped occurrences | Degraded parts | Degraded system passes | Missed critique batches | Ungraded drafts | Parser drops | Skipped files | Missing patches | Files in failed parts |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+        for summary in summaries:
+            d = summary.diagnostics
+            if d:
+                lines.append(
+                    f"| {summary.variant} | {d.get('detected_signals', 0)}/{d.get('total_signals', 0)} "
+                    f"| {d.get('locations', 0)} | {d.get('overflow', 0)} | {d.get('grouped', 0)} "
+                    f"| {d.get('degraded', 0)}/{d.get('parts', 0)} | "
+                    f"{d.get('degraded_system', 0)}/{d.get('system_passes', 0)} | "
+                    f"{d.get('critique_timeouts_or_errors', 0)} | {d.get('unverified', 0)} "
+                    f"| {d.get('parser_drops', 0)} | {d.get('unread', 0)} | "
+                    f"{d.get('missing_patch', 0)} | {d.get('failed_part_files', 0)} |"
+                )
+    pair = run.paired_summary()
+    if pair is not None:
+        lines.extend(
+            [
+                "",
+                "### Same-commit comparison",
+                "",
+                f"{pair['prs']} paired PRs, {pair['excluded']} excluded. Only successful replays "
+                "with the same head, signals and diagnostics available on both sides qualify. "
+                "Partial reads remain in the sample.",
+            ]
+        )
+        if pair["prs"]:
+            lines.extend(
+                [
+                    "",
+                    f"All-location line matches out of {pair['signals']} signals — "
+                    f"A {pair['matched_a']} ({_usd(pair['cost_a'])}), B {pair['matched_b']} ({_usd(pair['cost_b'])}). "
+                    f"B matched more signals on {pair['more']} PRs and fewer on {pair['fewer']}.",
+                ]
+            )
     by_name = {s.variant: s for s in summaries}
     if "A" in by_name and "B" in by_name:
         a, b = by_name["A"], by_name["B"]
@@ -137,6 +181,7 @@ def render_plan(plan: Any, variants: list[Any], limit_usd: float) -> str:
         f"Backtest plan: {len(plan.prs)} pull request(s) × {len(variants)} configuration(s)",
         "",
     ]
+    lines.extend(f"  {v.name} = {v.label}" for v in variants)
     for entry in plan.prs:
         est = ", ".join(f"{k}: {_usd(v)}" for k, v in entry.estimated_cost_usd.items())
         problem = f"  [{entry.error}]" if entry.error else ""
