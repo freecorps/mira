@@ -46,6 +46,27 @@ _CHECKS = (
 _RULES = [(re.compile(r"\b(?:" + check.tokens + r")\b", re.I), check) for check in _CHECKS]
 
 
+# Match quoted spans before comment delimiters, so a URL or a hash inside
+# a string cannot hide a call later on the same line. This is a bounded
+# single-line heuristic, not a parser for multi-line literals or comments.
+_QUOTED = r""""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`"""
+_HASH_COMMENTS = re.compile(_QUOTED + r"|#.*")
+_SLASH_COMMENTS = re.compile(_QUOTED + r"|//.*|/\*.*?(?:\*/|$)")
+_DASH_COMMENTS = re.compile(_QUOTED + r"|--.*|/\*.*?(?:\*/|$)")
+_DECLARATION = re.compile(
+    r"\b(?:(?:def|fn|func(?:\s*\([^()]*\))?)\s+|function(?:\s*\*\s*|\s+))(?:gather|spawn)\b(?=\s*\()",
+    re.I,
+)
+
+
+def _non_code(language: str) -> re.Pattern[str]:
+    if language in {"python", "ruby", "bash", "zsh", "yaml", "toml", "r", "elixir"}:
+        return _HASH_COMMENTS
+    if language in {"sql", "lua", "haskell"}:
+        return _DASH_COMMENTS
+    return _SLASH_COMMENTS
+
+
 def review_questions(files: Iterable[FileDiff]) -> str:
     """At most one anchor per check, four checks per part. Never echo code."""
     hits: dict[int, tuple[int, str]] = {}
@@ -53,15 +74,17 @@ def review_questions(files: Iterable[FileDiff]) -> str:
     for file in files:
         if file.is_binary or not re.fullmatch(r"[\w@./+-]{1,160}", file.path):
             continue
+        non_code = _non_code(file.language)
         for hunk in file.hunks:
             number = hunk.target_start
             for line in hunk.content.splitlines():
                 if line.startswith("+"):
                     position += 1
                     code = line[1:1025].lstrip()
-                    if not code.startswith(
-                        ("#", "//", "/*", "* ", "-- ", "def gather(", "def spawn(")
-                    ):
+                    if not code.startswith(("#", "//", "* ", "-- ")):
+                        # Mask only the declaration. A real call in the same
+                        # line's body or default arguments is still relevant.
+                        code = _DECLARATION.sub(" ", non_code.sub(" ", code))
                         for i, (pattern, _) in enumerate(_RULES):
                             if i not in hits and pattern.search(code):
                                 hits[i] = (position, f"{file.path}:{number}")
