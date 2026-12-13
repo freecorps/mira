@@ -2211,6 +2211,9 @@ class ReviewEngine:
         # The staged pipeline's clock (docs/review-pipeline.md): every stage
         # after preparation takes its deadline from what is left of it.
         staged = self.config.review.pipeline == "staged"
+        focused = staged and self.config.review.self_critique and self.config.review.focused_review
+        # Leave room for a degraded read and a short critic before the summary.
+        parts_fraction = PARTS_FRACTION - 0.15 if focused else PARTS_FRACTION
         review_budget = ReviewBudget(
             started=stage_started,
             total=float(self.config.review.time_budget_seconds) if staged else 0.0,
@@ -3146,6 +3149,9 @@ class ReviewEngine:
         critic_llm = (
             self.llm if self.config.review.critique_model == "review" else self.indexing_llm
         )
+        if focused and self.config.review.critique_model == "review":
+            critic_llm = self._degraded_llm()
+        critic_slots = _asyncio.Semaphore(self.config.review.max_concurrent_chunks)
         # Findings a part already had verified (by id), so the pass after the
         # parts does not grade them twice.
         verified_ids: set[int] = set()
@@ -3164,7 +3170,12 @@ class ReviewEngine:
                 source_fetcher=source,
                 plausible_min_confidence=self.config.review.critique_plausible_min_confidence,
                 critic_llm=critic_llm,
+                focused=focused,
             )
+
+        async def _focused_grade(batch: list[ReviewComment]) -> list[ReviewComment]:
+            async with critic_slots:
+                return await _grade(batch)
 
         async def _verify(comments: list[ReviewComment]) -> list[ReviewComment]:
             """Grade ``comments`` in batches side by side, within the budget.
@@ -3182,12 +3193,36 @@ class ReviewEngine:
                 if left is not None
                 else None
             )
+            if focused:
+                # Verify blockers independently. Deterministic scanner results
+                # do not need a model to confirm their own database lookups.
+                model_drafts = [c for c in comments if c.source_pass != "osv"]
+                blockers = [c for c in model_drafts if c.severity == Severity.BLOCKER]
+                for c in blockers:
+                    c.require_proven = True
+                others = [c for c in model_drafts if c.severity != Severity.BLOCKER]
+                size = min(size, 4)
+                batches = [[c] for c in blockers] + [
+                    others[i : i + size] for i in range(0, len(others), size)
+                ]
+                seconds = left
+                if left is not None and left <= 0:
+                    return comments
             graded = await _asyncio.gather(
                 *(
-                    within(_grade(batch), seconds, batch, "Self-critique batch", audit)
+                    within(
+                        _focused_grade(batch) if focused else _grade(batch),
+                        seconds,
+                        batch,
+                        "Self-critique batch",
+                        audit,
+                    )
                     for batch in batches
                 )
             )
+            if focused:
+                kept_ids = {id(c) for batch in graded for c in batch}
+                return [c for c in comments if c.source_pass == "osv" or id(c) in kept_ids]
             return [c for batch in graded for c in batch]
 
         async def _verify_part(idx: int, comments: list[ReviewComment]) -> list[ReviewComment]:
@@ -3198,6 +3233,7 @@ class ReviewEngine:
                 self.config.filter,
                 review_round=review_round,
                 group_findings=self.config.review.group_findings,
+                deduplicate=not focused,
                 apply_cap=False,
             )
             _audit_stage(audit, "noise_filter", drafted, kept)
@@ -3242,7 +3278,7 @@ class ReviewEngine:
                         deadline_at = now + budget_seconds if budget_seconds else None
                         limit: float | None = budget_seconds or None
                         if staged:
-                            parts_due = review_budget.deadline(PARTS_FRACTION)
+                            parts_due = review_budget.deadline(parts_fraction)
                             if parts_due is not None:
                                 deadline_at = min(deadline_at or parts_due, parts_due)
                             # The degraded read may run past the deadline by its
@@ -3398,13 +3434,13 @@ class ReviewEngine:
             if staged:
                 # Two calls at most, like a part, done when the parts are; and
                 # dropped rather than read without thinking if they fail.
-                left = review_budget.left(PARTS_FRACTION)
+                left = review_budget.left(parts_fraction)
                 if left is not None:
                     seconds = max(1, int(left))
                     deadline_seconds = (
                         min(deadline_seconds, seconds) if deadline_seconds else seconds
                     )
-                due = review_budget.deadline(PARTS_FRACTION)
+                due = review_budget.deadline(parts_fraction)
                 system_outcome = PartOutcome()
 
                 async def _two_hops(model: Any, messages: list, executor: Any, **_kw: Any) -> str:
@@ -3450,7 +3486,7 @@ class ReviewEngine:
         )
         # Beside the parts, and done when they are: a pass that adds findings
         # must not be what holds the review past its budget.
-        side_seconds = review_budget.left(PARTS_FRACTION)
+        side_seconds = review_budget.left(parts_fraction)
         if side_seconds is not None:
             side_seconds = max(side_seconds, float(self.config.review.degraded_call_seconds))
 
@@ -3597,6 +3633,7 @@ class ReviewEngine:
             self.config.filter,
             review_round=review_round,
             group_findings=self.config.review.group_findings,
+            deduplicate=not focused,
             apply_cap=False,
         )
         _audit_stage(audit, "noise_filter", all_comments, final_comments)
@@ -3632,6 +3669,30 @@ class ReviewEngine:
                         ]
             except Exception as exc:
                 logger.warning("Self-critique pass failed, keeping original comments: %s", exc)
+        incomplete: set[str] = set()
+        if focused:
+            verified = []
+            for c in final_comments:
+                if c.source_pass == "osv" or c.critique_grade in ("proven", "plausible"):
+                    verified.append(c)
+                else:
+                    incomplete.add(c.path)
+                    audit.append(
+                        _audit_drop(c, "unverified", "No unambiguous evidence grade in time")
+                    )
+            if incomplete:
+                unread_paths.update(incomplete.intersection(selected_paths))
+                selected_paths = [p for p in selected_paths if p not in incomplete]
+                skipped_paths_only = sorted({*skipped_paths_only, *incomplete})
+            # Only verified occurrences can be attached to another finding.
+            final_comments = filter_noise(
+                verified,
+                self.config.filter,
+                review_round=review_round,
+                group_findings=self.config.review.group_findings,
+                apply_cap=False,
+            )
+            _audit_stage(audit, "noise_filter", verified, final_comments)
         # A blocker too few passes voted for stands only on a `proven` grade;
         # one the critic did not prove (or never graded) goes here.
         final_comments, unproven = drop_unproven(final_comments)
@@ -3685,8 +3746,9 @@ class ReviewEngine:
 
         if self.config.review.include_summary:
             original_summary = " ".join(summaries) if summaries else ""
-            if any(item.get("stage") == "contradicted" for item in audit):
-                original_summary = ""
+            if focused or any(item.get("stage") == "contradicted" for item in audit):
+                count = len(final_comments) + len(overflow_comments)
+                original_summary = f"Review reported {count} finding(s)." if count else ""
             # Regenerate from the FINAL filed outputs so summary prose can't
             # claim issues that were dropped by the filter/critique passes.
             try:
@@ -3708,6 +3770,9 @@ class ReviewEngine:
         else:
             summary = ""
 
+        if incomplete:
+            note = f"Verification incomplete for {len(incomplete)} file(s). Unverified drafts were withheld."
+            summary = f"{note}\n\n{summary}" if final_comments and summary else note
         walkthrough = await walkthrough_task
         if walkthrough is not None and dependency_updates_task is not None:
             # Usually long finished: it started with the review. A lookup still

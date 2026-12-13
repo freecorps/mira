@@ -252,3 +252,21 @@ of two or three is within run-to-run noise; the Eco rows sit below the
 agentic pipeline on every run. `mira backtest --config A.yaml --config-b
 B.yaml` (with `review.pipeline: agentic` in one) runs the same comparison on
 merged diffs; see [backtest](backtest.md).
+
+## Focused evidence checks (opt-in)
+
+Set `review.focused_review: true` with `review.pipeline: staged` and
+`review.self_critique: true`. The default stays off for existing deployments.
+
+The first read gets 55% of the wall clock, leaving more room for fallback and
+verification. The review-tier critic uses the degraded reasoning setting.
+Each blocker gets its own check and needs a `proven` grade. Other model
+findings share checks in groups of at most four. The critic pool respects
+`max_concurrent_chunks`. Extra calls can raise costs on noisy changes.
+Grouping waits until after grading. Deterministic OSV matches bypass the critic.
+
+Missing, malformed or repeated grades and timed-out checks withhold the
+affected drafts, mark coverage incomplete and prevent automatic approval.
+A valid `plausible` grade can still support a warning under the configured
+confidence policy. The grades reflect a model's assessment of supplied
+evidence. They are not a guarantee that a bug reproduces.

@@ -118,6 +118,7 @@ def filter_noise(
     *,
     group_findings: bool = False,
     apply_cap: bool = True,
+    deduplicate: bool = True,
 ) -> list[ReviewComment]:
     """Apply the full noise filtering pipeline.
 
@@ -153,7 +154,8 @@ def filter_noise(
     result = [c for c in comments if c.confidence >= _floor(c)]
     result = [c for c in result if c.severity >= min_severity]
     result.sort(key=lambda c: (c.severity, c.confidence), reverse=True)
-    result = _deduplicate(result, group=group_findings)
+    if deduplicate:
+        result = _deduplicate(result, group=group_findings)
     if not apply_cap:
         return result
 

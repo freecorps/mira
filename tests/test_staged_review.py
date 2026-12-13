@@ -898,3 +898,66 @@ async def test_exact_paths_do_not_include_old_or_deleted_names():
             "x.py", 1, None, Severity.WARNING, "bug", "Broken import", f"`{path}` não existe.", 0.9
         )
         assert bool(contradicted_path(c, present)) == (path in present)
+
+
+@pytest.mark.parametrize(
+    "grade,expected,partial",
+    [
+        ("proven", True, False),
+        ("plausible", False, False),
+        ("unsupported", False, False),
+        ("missing", False, True),
+        ("duplicate", False, True),
+        ("failure", False, True),
+    ],
+)
+async def test_focused_blockers_require_an_unambiguous_grade(grade, expected, partial):
+    prompts = []
+
+    async def answer(messages, tools, **kw):
+        if tools[0]["function"]["name"] == "submit_critique":
+            prompts.append(str(messages))
+            if grade == "failure":
+                raise RuntimeError("provider unavailable")
+            v = {
+                "index": 0,
+                "evidence": "proven" if grade == "duplicate" else grade,
+                "reason": "guard at line 1",
+            }
+            return json.dumps(
+                {"verdicts": [] if grade == "missing" else [v, v] if grade == "duplicate" else [v]}
+            )
+        body = json.loads(review_json("Broken initialization"))
+        body["comments"][0].update(severity="blocker", confidence=0.99, existing_code="value_0 = 0")
+        return json.dumps(body)
+
+    cfg = _engine_config(self_critique=True, focused_review=True, system_pass=False)
+    result = await ReviewEngine(config=cfg, llm=_model(answer)).review_diff(_diff(["src/a.py"]))
+    assert len(prompts) == 1 and "short-circuit" in prompts[0]
+    assert bool(result.comments) is expected
+    assert bool(result.skipped_paths) is partial
+    assert result.reviewed_files == int(not partial)
+    assert any(e["stage"] == "unverified" for e in result.audit) is partial
+    if partial:
+        assert "Verification incomplete" in result.summary
+
+
+async def test_focused_grade_before_duplicate_filter():
+    calls = []
+
+    async def answer(messages, tools, **kw):
+        if tools[0]["function"]["name"] == "submit_critique":
+            calls.append(str(messages))
+            grade = "proven" if "Real bug" in str(messages) else "unsupported"
+            return json.dumps(
+                {"verdicts": [{"index": 0, "evidence": grade, "reason": "expression on line 1"}]}
+            )
+        body = json.loads(review_json("False alarm", "Real bug"))
+        for c in body["comments"]:
+            c.update(severity="blocker", confidence=0.99, existing_code="value_0 = 0")
+        return json.dumps(body)
+
+    cfg = _engine_config(self_critique=True, focused_review=True, system_pass=False)
+    result = await ReviewEngine(config=cfg, llm=_model(answer)).review_diff(_diff(["src/a.py"]))
+    assert len(calls) == 2
+    assert [c.title for c in result.comments] == ["Real bug"]

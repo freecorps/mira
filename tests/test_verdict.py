@@ -270,3 +270,9 @@ def test_open_notes_from_earlier_rounds_do_not_block_approval():
     notes = _result(open_prior_severities=["suggestion", "nitpick", ""])
     verdict = decide_verdict(notes, _config(), _pr(), "mira")
     assert verdict is not None and verdict.event == APPROVE
+
+
+def test_incomplete_evidence_stays_silent_even_with_relaxed_coverage():
+    config = _config(mode="approve", require_all_files_reviewed=False)
+    result = _result(audit=[{"stage": "unverified"}])
+    assert decide_verdict(result, config, _pr(), "mira") is None
