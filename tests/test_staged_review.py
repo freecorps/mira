@@ -961,3 +961,45 @@ async def test_focused_grade_before_duplicate_filter():
     result = await ReviewEngine(config=cfg, llm=_model(answer)).review_diff(_diff(["src/a.py"]))
     assert len(calls) == 2
     assert [c.title for c in result.comments] == ["Real bug"]
+
+
+def test_questions_track_new_line_numbers_without_copying_source():
+    from mira.core.review_questions import review_questions
+
+    file = _diff_file("a.py", 40, ["pass"])
+    file.hunks[
+        0
+    ].content = "@@ -1,2 +40,3 @@\n-release()\n context\n+await gather(secret_input)\n+retry()\n"
+    questions = review_questions([file])
+    assert "a.py:41" in questions and "a.py:42" in questions
+    assert "secret_input" not in questions and "acquired resource" not in questions
+    assert review_questions([_diff_file("b.py", 1, ["mycache = 1"])]) == ""
+
+
+def test_questions_bounded_and_prioritize_lifecycle_across_files():
+    from mira.core.review_questions import review_questions
+
+    files = [
+        _diff_file("a.py", 1, ["close()", "cache()", "schema()", "rollback()", "retry()"]),
+        _diff_file("b.py", 3, ["task.cancel()", "task.cancel()"]),
+    ]
+    questions = review_questions(files)
+    assert questions.count("\n- ") == 4
+    assert questions.count("b.py:") == 1 and "b.py:3" in questions
+    files[0].path = "a\nb.py"
+    assert review_questions(files[:1]) == ""
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_directed_questions_are_part_of_the_first_read_only_when_enabled(enabled):
+    prompts = []
+
+    async def answer(messages, tools, **kw):
+        prompts.append(str(messages))
+        return review_json()
+
+    cfg = _engine_config(self_critique=True, focused_review=enabled, system_pass=False)
+    diff = _diff(["src/a.py"]).replace("value_0 = 0", "task.cancel()")
+    await ReviewEngine(config=cfg, llm=_model(answer)).review_diff(diff)
+    assert len(prompts) == 1
+    assert ("awaits every sibling" in prompts[0]) is enabled

@@ -54,6 +54,7 @@ from mira.core.review_instructions import (
     load_repo_instructions,
     provider_reader,
 )
+from mira.core.review_questions import review_questions
 from mira.core.staged_review import (
     CRITIQUE_FRACTION,
     FOLLOWUP_RESERVE_TOKENS,
@@ -2851,13 +2852,25 @@ class ReviewEngine:
 
             part_instructions = repo_instructions.render(f.path for f in chunk.files)
 
+            include_manifest = True
+            questions = review_questions(chunk.files) if focused else ""
+
             def _messages(
                 history: dict,
                 part: str = "",
                 enclosing: str = "",
                 files: list | None = None,
             ) -> list[dict[str, str]]:
-                shared = "\n\n".join(p for p in (code_context_block, path_manifest, part) if p)
+                shared = "\n\n".join(
+                    p
+                    for p in (
+                        code_context_block,
+                        path_manifest if include_manifest else "",
+                        questions,
+                        part,
+                    )
+                    if p
+                )
                 return build_review_prompt(
                     files=chunk.files if files is None else files,
                     config=self.config,
@@ -2887,6 +2900,9 @@ class ReviewEngine:
                 part = "\n\n".join(p for p in (tool_output, part) if p)
             messages = _messages(chunk_history, part)
             prompt_limit = self.config.llm.max_context_tokens - self._output_reserve()
+            if questions and _size(messages) > prompt_limit:
+                questions = ""
+                messages = _messages(chunk_history, part)
             if _size(messages) > prompt_limit:
                 # Optional commit history must not displace owned diff hunks.
                 chunk_history = {}
@@ -2894,6 +2910,10 @@ class ReviewEngine:
             if _size(messages) > prompt_limit:
                 # Nor may the part's code context.
                 part = ""
+                messages = _messages(chunk_history)
+            if _size(messages) > prompt_limit and path_manifest:
+                # The deterministic existence check still sees all paths.
+                include_manifest = False
                 messages = _messages(chunk_history)
             if _size(messages) > prompt_limit and part_instructions:
                 # Nor, last of all, the repository's instructions.
