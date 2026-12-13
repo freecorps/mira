@@ -52,6 +52,7 @@ _RULES = [(re.compile(r"\b(?:" + check.tokens + r")\b", re.I), check) for check 
 _QUOTED = r""""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`"""
 _HASH_COMMENTS = re.compile(_QUOTED + r"|#.*")
 _SLASH_COMMENTS = re.compile(_QUOTED + r"|//.*|/\*.*?(?:\*/|$)")
+_MIXED_COMMENTS = re.compile(_SLASH_COMMENTS.pattern + r"|#.*")
 _DASH_COMMENTS = re.compile(_QUOTED + r"|--.*|/\*.*?(?:\*/|$)")
 _DECLARATION = re.compile(
     r"\b(?:(?:def|fn|func(?:\s*\([^()]*\))?)\s+|function(?:\s*\*\s*|\s+))(?:gather|spawn)\b(?=\s*\()",
@@ -60,8 +61,10 @@ _DECLARATION = re.compile(
 
 
 def _non_code(language: str) -> re.Pattern[str]:
-    if language in {"python", "ruby", "bash", "zsh", "yaml", "toml", "r", "elixir"}:
+    if language in {"python", "ruby", "bash", "zsh", "yaml", "toml", "r", "elixir", "perl"}:
         return _HASH_COMMENTS
+    if language in {"php", "terraform"}:
+        return _MIXED_COMMENTS
     if language in {"sql", "lua", "haskell"}:
         return _DASH_COMMENTS
     return _SLASH_COMMENTS
