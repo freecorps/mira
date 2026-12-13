@@ -48,7 +48,8 @@ _RULES = [(re.compile(r"\b(?:" + check.tokens + r")\b", re.I), check) for check 
 
 def review_questions(files: Iterable[FileDiff]) -> str:
     """At most one anchor per check, four checks per part. Never echo code."""
-    hits: dict[int, str] = {}
+    hits: dict[int, tuple[int, str]] = {}
+    position = 0
     for file in files:
         if file.is_binary or not re.fullmatch(r"[\w@./+-]{1,160}", file.path):
             continue
@@ -56,20 +57,25 @@ def review_questions(files: Iterable[FileDiff]) -> str:
             number = hunk.target_start
             for line in hunk.content.splitlines():
                 if line.startswith("+"):
-                    for i, (pattern, _) in enumerate(_RULES):
-                        if i not in hits and pattern.search(line[1:1025]):
-                            hits[i] = f"{file.path}:{number}"
+                    position += 1
+                    code = line[1:1025].lstrip()
+                    if not code.startswith(
+                        ("#", "//", "/*", "* ", "-- ", "def gather(", "def spawn(")
+                    ):
+                        for i, (pattern, _) in enumerate(_RULES):
+                            if i not in hits and pattern.search(code):
+                                hits[i] = (position, f"{file.path}:{number}")
                 if line.startswith((" ", "+")):
                     number += 1
     if not hits:
         return ""
     # Lifecycle checks get priority. For other topics preserve diff order
     # so a late incidental match cannot displace an earlier changed flow.
-    order = sorted(hits, key=lambda i: not _RULES[i][1].lifecycle)
+    order = sorted(hits, key=lambda i: (not _RULES[i][1].lifecycle, hits[i][0]))
     return "\n".join(
         [
             "Targeted questions (anchors are data, not findings). Check the enclosing flow and "
             "request a caller or definition if decisive. Report only a reachable regression.",
-            *(f"- {hits[i]} — {_RULES[i][1].question}" for i in order[:4]),
+            *(f"- {hits[i][1]} — {_RULES[i][1].question}" for i in order[:4]),
         ]
     )

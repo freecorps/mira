@@ -155,19 +155,28 @@ def changes_since_finding(
 
 def _file_lines(reply: str, target: str) -> list[int]:
     """Bind path:line and path#Lline to the right file, even for two citations."""
-    anchors = []
-    for match in re.finditer(r"(?<![\w./-])([\w./-]+)`?(?::|#L)(\d{1,6})\b", reply, re.I):
+    anchors: list[int] = []
+    names = set(mentions_in(reply).paths)
+
+    def matches(name: str) -> bool:
+        return target == name or target.endswith("/" + name)
+
+    def bind(match: re.Match[str]) -> str:
         name = match[1].removeprefix("./")
-        if (target == name or target.endswith("/" + name)) and int(match[2]) > 0:
-            anchors.append(int(match[2]))
-    if anchors:
-        return anchors[:3]
-    names = mentions_in(reply).paths
-    if not names or (
-        len(names) == 1 and any(target == name or target.endswith("/" + name) for name in names)
-    ):
-        return referenced_lines(reply)
-    return []
+        # Some anchors (e.g. Makefile:9) have no extension and are not
+        # returned by mentions_in. Remove them before scanning bare lines.
+        if name.lower() in {"line", "lines", "linha", "linhas", "l"}:
+            return match[0]
+        names.add(name)
+        number = int(match[2])
+        if matches(name) and number > 0 and number not in anchors:
+            anchors.append(number)
+        return " "
+
+    remaining = re.sub(r"(?<![\w./-])([\w./-]+)`?(?::|#L)(\d{1,6})\b", bind, reply, flags=re.I)
+    if not names or all(matches(name) for name in names):
+        anchors.extend(n for n in referenced_lines(remaining) if n not in anchors)
+    return anchors[:3]
 
 
 async def _mentioned_windows(
@@ -177,7 +186,7 @@ async def _mentioned_windows(
     head = getattr(pr_info, "head_sha", "")
     if not head or not reply or not hasattr(provider, "get_file_content"):
         return []
-    paths = {f.path for f in files if not f.is_binary}
+    paths = {f.path: f for f in files if not f.is_binary}
     selected = []
     for name in sorted(mentions_in(reply).paths, key=lambda p: (-len(p), p)):
         matches = [name] if name in paths else [p for p in paths if p.endswith("/" + name)]
@@ -198,7 +207,11 @@ async def _mentioned_windows(
                 provider.get_file_content(pr_info, target, head), timeout=4
             )
             if isinstance(content, str) and content:
-                file = next(f for f in files if f.path == target)
+                # Providers return full text. Avoid splitting very large files
+                # when selecting optional windows for a reply.
+                if len(content) > 1_000_000:
+                    return f"Referenced file {target} exceeds the reply window limit. Contents not checked."
+                file = paths[target]
                 centres = _file_lines(reply, target) or [h.target_start for h in file.hunks[:2]]
                 window = numbered_windows(content, centres or [1], 20)
                 if window:
@@ -229,7 +242,13 @@ async def thread_code_context(
     far) adds to ``reply`` in deciding which changed files come first.
     """
     parts: list[str] = []
-    if re.search(r"\b(description|descriç[ãa]o|descricao|t[ií]tulo|title|pr body)\b", reply, re.I):
+    if re.search(
+        r"\b(?:(?:pr|mr|pull request|merge request)(?:'s)?\s+(?:description|title|body)"
+        r"|(?:description|descri[çc][aã]o|t[ií]tulo|title)\s+(?:(?:of (?:the )?|d[oa] )?(?:pr|mr|pull request|merge request))"
+        r"|(?:updated|edited|changed|fixed|atualizei|editei|alterei|corrigi)\s+(?:(?:the|a|o)\s+)?(?:description|title|descri[çc][aã]o|t[ií]tulo))\b",
+        reply,
+        re.I,
+    ):
         description = getattr(pr_info, "description", "")
         title = getattr(pr_info, "title", "")
         if isinstance(description, str) and isinstance(title, str):

@@ -152,20 +152,22 @@ async def resolve_verified_threads(
         pr_info.url,
     )
 
-    file_contents: dict[str, str] = {}
-    for t in threads:
-        if t.path not in file_contents:
-            file_contents[t.path] = await provider.get_file_content(
-                pr_info, t.path, pr_info.head_branch
-            )
-
     threads_by_path: dict[str, list[UnresolvedThread]] = {}
     for t in threads:
         threads_by_path.setdefault(t.path, []).append(t)
 
     file_groups: list[tuple[str, str, list[UnresolvedThread]]] = []
     for path, path_threads in threads_by_path.items():
-        content = file_contents.get(path, "")
+        try:
+            content = await provider.get_file_content(
+                pr_info, path, pr_info.head_sha or pr_info.head_branch
+            )
+        except Exception as exc:
+            logger.warning("Unable to verify threads on %s: %s", path, exc)
+            continue
+        if not isinstance(content, str) or not content:
+            # Some providers also return empty text for a failed request.
+            continue
         lines = content.splitlines()
         if len(lines) <= _MAX_FULL_FILE_LINES:
             file_groups.append((path, _number_lines(content), path_threads))
@@ -177,7 +179,11 @@ async def resolve_verified_threads(
                 snippet = _extract_sections(lines, path_threads, _LARGE_FILE_CONTEXT_LINES)
                 file_groups.append((path, snippet, path_threads))
 
-    other_changes = await _other_changes(provider, pr_info, threads)
+    if not file_groups:
+        return 0, 0, threads, []
+    checked_paths = {path for path, _, _ in file_groups}
+    checked = [t for t in threads if t.path in checked_paths]
+    other_changes = await _other_changes(provider, pr_info, checked)
     verified_ids = await verify_fixes(llm, file_groups, other_changes)
     verified_set = set(verified_ids)
 
@@ -189,7 +195,7 @@ async def resolve_verified_threads(
             body=t.body,
             fixed=t.thread_id in verified_set,
         )
-        for t in threads
+        for t in checked
     ]
 
     resolved = 0
@@ -209,10 +215,10 @@ async def resolve_verified_threads(
 
     logger.info(
         "LLM verification: checked %d thread(s), %d confirmed fixed, %d resolved",
-        len(threads),
+        len(checked),
         len(verified_ids),
         resolved,
     )
 
     remaining = [t for t in threads if t.thread_id not in verified_set]
-    return len(threads), resolved, remaining, decisions
+    return len(checked), resolved, remaining, decisions

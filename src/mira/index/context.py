@@ -42,7 +42,10 @@ class ProviderSourceFetcher:
         self._provider = provider
         self._pr_info = pr_info
         self._ref = ref
-        self._cache: dict[str, str | None] = {}
+        self._cache: dict[str, str] = {}
+        # One immediate retry for a transient failure. Repeated misses at
+        # this revision share a short cooldown, never evidence of absence.
+        self._failures: dict[str, float] = {}
         # Reads in flight, so readers that ask for the same file at the same
         # time — dependency discovery and code context do, on every changed
         # file — share one request instead of racing two.
@@ -51,6 +54,8 @@ class ProviderSourceFetcher:
     async def fetch(self, path: str) -> str | None:
         if path in self._cache:
             return self._cache[path]
+        if time.monotonic() < self._failures.get(path, 0):
+            return None
         pending = self._pending.get(path)
         if pending is not None:
             return await asyncio.shield(pending)
@@ -65,6 +70,10 @@ class ProviderSourceFetcher:
         finally:
             self._pending.pop(path, None)
             future.set_result(self._cache.get(path))
+        if path in self._cache:
+            self._failures.pop(path, None)
+        else:
+            self._failures[path] = time.monotonic() + 30 if path in self._failures else 0
         return self._cache.get(path)
 
 

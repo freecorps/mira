@@ -22,9 +22,9 @@ import {
   TableRow,
 } from "@/components/ui/table"
 import { api } from "@/lib/api"
+import { attentionReason, coverageRows } from "@/lib/review-coverage"
 import type {
   BacktestRun,
-  BacktestResult,
   EscapedBug,
   QualityScore,
   ReviewDiagnostics,
@@ -351,18 +351,6 @@ function Coverage({ counts: d }: { counts: ReviewDiagnostics }) {
   )
 }
 
-function attentionReason(r: BacktestResult) {
-  const d = r.diagnostics
-  if (r.error || r.skipped_reason) return r.error || r.skipped_reason
-  if (r.blocked_writes) return "Write blocked"
-  if (d?.unread || d?.unverified) return "Partial"
-  if (d?.critique_timeouts_or_errors) return "Missed critique"
-  if (d?.degraded || d?.degraded_system) return "Degraded"
-  if ((d?.detected_signals ?? 0) < (d?.total_signals ?? 0))
-    return "Missed signal"
-  return ""
-}
-
 function RunDetail({ run }: { run: BacktestRun }) {
   const [attentionOnly, setAttentionOnly] = useState(false)
   const { data, loading, error } = useAsync(
@@ -373,12 +361,7 @@ function RunDetail({ run }: { run: BacktestRun }) {
   if (error) return <p className="text-sm text-destructive">{error}</p>
   const results = data?.results ?? []
   const pair = data?.paired
-  const flagged = new Set(
-    results.filter(attentionReason).map((r) => r.pr_number)
-  )
-  const visible = attentionOnly
-    ? results.filter((r) => flagged.has(r.pr_number))
-    : results
+  const { count, visible } = coverageRows(results, attentionOnly)
   return (
     <div className="space-y-3">
       {pair && (
@@ -424,7 +407,7 @@ function RunDetail({ run }: { run: BacktestRun }) {
           aria-pressed={attentionOnly}
           onClick={() => setAttentionOnly(!attentionOnly)}
         >
-          Misses or coverage gaps ({flagged.size} PRs)
+          Misses or coverage gaps ({count} PRs)
         </Button>
       </div>
       <Table>
