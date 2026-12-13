@@ -106,6 +106,51 @@ async def test_reads_pass_through_and_unknown_methods_fail_closed() -> None:
 # ─────────────────────────────────────────────────────────── line helpers ──
 
 
+def test_presentation_does_not_hide_detected_locations():
+    from mira.quality.backtest import review_diagnostics
+
+    shown = _comment("a.py", 10)
+    shown.occurrences = [_comment("b.py", 20)]
+    result = ReviewResult(
+        comments=[shown],
+        overflow_comments=[_comment("c.py", 30)],
+        audit=[
+            {"stage": "staged_part", "chunk": 1, "degraded": True, "lookups": ["sensitive"]},
+            {"stage": "staged_part", "chunk": "system", "degraded": False},
+            {"stage": "stage_left_out", "what": "Self-critique batch", "error": "sensitive"},
+        ],
+    )
+    signals = [Signal(SIGNAL_FIX_COMMIT, p, n, n) for p, n in [("b.py", 20), ("c.py", 30)]]
+    assert score_findings(result.comments, signals)[1].positives_caught == 0
+    counts = review_diagnostics(result, signals, 0)
+    assert counts["detected_signals"] == counts["total_signals"] == 2
+    assert counts["grouped"] == counts["overflow"] == 1
+    assert counts["parts"] == counts["degraded"] == counts["critique_timeouts_or_errors"] == 1
+    assert "sensitive" not in str(counts)
+
+
+def test_parser_discard_reasons_exclude_generated_text():
+    from mira.llm.response_parser import LLMReviewResponse, convert_to_review_comments
+
+    audit = []
+    response = LLMReviewResponse.model_validate(
+        {
+            "comments": [
+                {"path": "sensitive", "line": 1},
+                {"path": "a", "line": 0},
+                {"path": "a", "line": 2, "suggestion": "sensitive"},
+            ]
+        }
+    )
+    assert convert_to_review_comments(response, {"a"}, audit=audit) == []
+    assert [row["reason"] for row in audit] == [
+        "outside_part",
+        "invalid_line",
+        "missing_explanation",
+    ]
+    assert "sensitive" not in str(audit)
+
+
 def test_changed_lines_reports_both_sides_and_insertion_points() -> None:
     diff = (
         "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n"
@@ -260,6 +305,10 @@ async def test_end_to_end_replay_scores_and_never_writes(
         stored = store.get_backtest_run(run.id)
         assert stored is not None and stored["status"] == "completed"
         assert stored["results"][0]["score"]["tp"] == result.score.tp
+        assert stored["results"][0]["head_sha"] == result.head_sha
+        assert stored["results"][0]["diagnostics"]["detected_signals"] == 2
+        assert stored["summaries"][0]["diagnostics"] == result.diagnostics
+        assert "_diagnostics" not in stored["params"]
         assert store.list_backtest_runs()[0]["id"] == run.id
 
     markdown = render_markdown(run)

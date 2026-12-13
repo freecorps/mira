@@ -24,7 +24,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from mira.models import MergedPullRequest, PRInfo
+from mira.models import MergedPullRequest, PRInfo, ReviewResult
 from mira.quality.config_models import BacktestConfig
 from mira.quality.ground_truth import collect_signals
 from mira.quality.models import BacktestRun, PRBacktest, Signal
@@ -364,6 +364,7 @@ class BacktestRunner:
             pr_title=entry.merged.title,
             pr_url=entry.merged.url,
             merged_at=entry.merged.merged_at,
+            head_sha=entry.pr_info.head_sha,
             signals=list(signals),
         )
         result.score.positives = sum(1 for s in signals if s.positive)
@@ -410,6 +411,7 @@ class BacktestRunner:
             )
             result.findings = scored
             result.score = score
+            result.diagnostics = review_diagnostics(review, signals, self.limits.line_tolerance)
         return result
 
     async def _emit(
@@ -437,6 +439,53 @@ class BacktestRunner:
             self.quality_store.save_backtest_run(run)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Could not store backtest run: %s", exc)
+
+
+def review_diagnostics(
+    review: ReviewResult, signals: list[Signal], tolerance: int
+) -> dict[str, int]:
+    """Separate presentation from detection. Only aggregate counts leave the audit."""
+    from collections import Counter
+
+    locations = [c for primary in review.all_findings for c in (primary, *primary.occurrences)]
+    _, score = score_findings(locations, signals, tolerance=tolerance)
+    counts = Counter(
+        detected_signals=score.positives_caught,
+        total_signals=score.positives,
+        locations=len(locations),
+        overflow=len(review.overflow_comments),
+        grouped=len(locations) - len(review.all_findings),
+        unread=len(review.skipped_paths),
+    )
+    for item in review.audit:
+        stage = item.get("stage")
+        if stage == "staged_part" and item.get("chunk") != "system":
+            counts["parts"] += 1
+            counts["degraded"] += int(bool(item.get("degraded")))
+        elif stage == "stage_left_out" and item.get("what") == "Self-critique batch":
+            counts["critique_timeouts_or_errors"] += 1
+        elif stage == "parser_drop":
+            counts["parser_drops"] += 1
+            reason = item.get("reason")
+            if reason in {
+                "outside_part",
+                "invalid_line",
+                "quote_mismatch",
+                "outside_diff",
+                "missing_explanation",
+            }:
+                counts["parser_" + reason] += 1
+        elif stage in {
+            "self_critique",
+            "already_posted",
+            "unproven",
+            "pass_vote",
+            "noise_filter",
+            "contradicted",
+            "unverified",
+        }:
+            counts[stage] += 1
+    return dict(counts)
 
 
 def _default_engine_factory(config: Any, clients: LLMBundle, provider: Any) -> Any:

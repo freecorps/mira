@@ -329,7 +329,7 @@ class QualityStore:
             + _RUN_COLUMNS
             + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(id) DO UPDATE SET status=excluded.status, "
-            "summary_json=excluded.summary_json, notes_json=excluded.notes_json, "
+            "summary_json=excluded.summary_json, notes_json=excluded.notes_json, params_json=excluded.params_json, "
             "total_cost_usd=excluded.total_cost_usd, finished_at=excluded.finished_at",
             (
                 run.id,
@@ -338,7 +338,15 @@ class QualityStore:
                 self._repo() or run.repo,
                 run.status,
                 _dumps(run.variants),
-                _dumps(run.params),
+                _dumps(
+                    {
+                        **run.params,
+                        "_diagnostics": {
+                            f"{r.variant}:{r.pr_number}": [r.head_sha, r.diagnostics]
+                            for r in run.results
+                        },
+                    }
+                ),
                 _dumps([s.to_dict() for s in run.summaries()]),
                 _dumps(run.notes),
                 float(run.estimated_cost_usd),
@@ -421,6 +429,7 @@ class QualityStore:
     @staticmethod
     def _run_listing(run: BacktestRun) -> dict[str, Any]:
         params = dict(run.params)
+        params.pop("_diagnostics", None)
         summaries = params.pop("_summaries", [])
         total = params.pop("_total_cost_usd", 0.0)
         return {
@@ -447,13 +456,22 @@ class QualityStore:
         )
         if not rows:
             return None
-        listing = self._run_listing(self._run_from_row(rows[0]))
+        run = self._run_from_row(rows[0])
+        listing = self._run_listing(run)
+        diagnostics = run.params.get("_diagnostics", {})
         result_rows = self._query(
             f"SELECT {_RESULT_COLUMNS} FROM quality_backtest_results WHERE run_id = ?{clause} "
             "ORDER BY pr_number DESC, variant ASC",
             (run_id, *params),
         )
-        listing["results"] = [self._result_from_row(r).to_dict() for r in result_rows]
+        results = []
+        for row in result_rows:
+            result = self._result_from_row(row)
+            key = f"{result.variant}:{result.pr_number}"
+            if key in diagnostics:
+                result.head_sha, result.diagnostics = diagnostics[key]
+            results.append(result.to_dict())
+        listing["results"] = results
         return listing
 
     @staticmethod

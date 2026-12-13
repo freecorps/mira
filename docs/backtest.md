@@ -117,6 +117,20 @@ commits sometimes touch neighbouring lines; line numbers drift between the
 reviewed head and the fix. Compare configurations on the *same* pull requests
 and treat absolute numbers as indicative.
 
+## Coverage and presentation
+
+The original scores use inline comments. The additional diagnostics count
+every final location, including grouped occurrences and overflow, against
+the same signals. Each signal counts at most once. This measures line
+coverage, so two unrelated issues on adjacent lines can still match.
+
+JSON includes the replay head when supplied by the provider, counts of
+degraded part attempts, unread files, missed critique batches and parser
+rejections by reason. These are event counts. Grouping can remove a draft
+from the main list while retaining its location. The audit text, tool
+arguments and model output stay out of diagnostics. Older runs lack these
+counters.
+
 ## The report
 
 Markdown (default) or JSON with: a per-configuration summary (findings, TP,

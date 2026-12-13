@@ -2946,6 +2946,7 @@ class ReviewEngine:
                         parsed,
                         {f.path for f in chunk.files},
                         diff_files=chunk.files,
+                        audit=audit,
                     ),
                     [
                         KeyIssue(issue=ki.issue, path=ki.path, line=ki.line)
@@ -3364,7 +3365,7 @@ class ReviewEngine:
 
             def _parse(raw: str) -> list[ReviewComment]:
                 return convert_to_review_comments(
-                    parse_llm_response(raw), reviewed, diff_files=filtered
+                    parse_llm_response(raw), reviewed, diff_files=filtered, audit=audit
                 )
 
             make_executor = None

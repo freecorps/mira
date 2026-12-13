@@ -141,6 +141,8 @@ class PRBacktest:
     # non-zero value is a bug worth reporting, not a thing that happened.
     blocked_writes: int = 0
     skipped_reason: str = ""
+    head_sha: str = ""
+    diagnostics: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -159,6 +161,8 @@ class PRBacktest:
             "error": self.error,
             "blocked_writes": self.blocked_writes,
             "skipped_reason": self.skipped_reason,
+            "head_sha": self.head_sha,
+            "diagnostics": dict(self.diagnostics),
         }
 
 
@@ -176,6 +180,7 @@ class VariantSummary:
     completion_tokens: int = 0
     cost_usd: float = 0.0
     latency_ms_total: int = 0
+    diagnostics: dict[str, int] = field(default_factory=dict)
 
     @property
     def mean_latency_ms(self) -> int:
@@ -194,6 +199,7 @@ class VariantSummary:
             "completion_tokens": self.completion_tokens,
             "cost_usd": round(self.cost_usd, 6),
             "mean_latency_ms": self.mean_latency_ms,
+            "diagnostics": dict(self.diagnostics),
         }
 
 
@@ -229,6 +235,8 @@ class BacktestRun:
             if result.score.has_ground_truth:
                 summary.prs_with_ground_truth += 1
             summary.score.add(result.score)
+            for key, value in result.diagnostics.items():
+                summary.diagnostics[key] = summary.diagnostics.get(key, 0) + value
             summary.prompt_tokens += result.prompt_tokens
             summary.completion_tokens += result.completion_tokens
             summary.cost_usd += result.cost_usd
