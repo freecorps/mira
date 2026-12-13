@@ -655,6 +655,25 @@ async def test_thread_reads_a_named_file_at_head_outside_the_hunk():
     assert "No file has changed" not in text
 
 
+async def test_oversized_mention_keeps_its_notice_and_the_other_file_window():
+    provider = MagicMock()
+    provider.get_pr_diff = AsyncMock(
+        return_value=_file_diff("src/large.py", "a", "b") + _file_diff("src/lib.py", "a", "b")
+    )
+
+    async def content(pr, path, ref):
+        if path == "src/large.py":
+            return "x" * 1_000_001
+        return {"src/app.py": "main()", "src/lib.py": "still_visible()"}[path]
+
+    provider.get_file_content = AsyncMock(side_effect=content)
+    text = await thread_code_context(
+        provider, _pr(), "src/app.py", 1, reply="see src/large.py:1 and src/lib.py:1"
+    )
+    assert "Referenced file src/large.py exceeds the reply window limit" in text
+    assert "still_visible()" in text
+
+
 async def test_thread_never_guesses_between_duplicate_basenames_or_fetches_arbitrary_files():
     provider = MagicMock()
     provider.get_pr_diff = AsyncMock(
