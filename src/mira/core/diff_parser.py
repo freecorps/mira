@@ -29,6 +29,8 @@ _EXTENSION_LANGUAGE_MAP: dict[str, str] = {
     ".hpp": "cpp",
     ".swift": "swift",
     ".php": "php",
+    ".pl": "perl",
+    ".pm": "perl",
     ".scala": "scala",
     ".sh": "bash",
     ".bash": "bash",
