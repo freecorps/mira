@@ -42,6 +42,14 @@ class TestSchemas:
 
 class TestReadFile:
     @pytest.mark.asyncio
+    async def test_supports_literal_reserved_characters_from_the_tree(self):
+        path = "src/a#1%:b.py"
+        ex = _executor({path: "hello"}, [path])
+        assert "hello" in await ex.execute("read_file", {"path": path})
+        for invalid in ["C:/abs", "../other.py", "a/../file", "unknown#fragment"]:
+            assert "[error" in await ex.execute("read_file", {"path": invalid})
+
+    @pytest.mark.asyncio
     async def test_returns_numbered_content(self):
         ex = _executor({"src/a.py": "alpha\nbeta\n"}, ["src/a.py"])
         out = await ex.execute("read_file", {"path": "src/a.py"})
