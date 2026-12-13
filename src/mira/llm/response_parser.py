@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from typing import Literal, get_args
 
 from pydantic import BaseModel, Field, ValidationError
 
@@ -23,6 +24,11 @@ from mira.models import (
 )
 
 logger = logging.getLogger(__name__)
+
+ParserDropReason = Literal[
+    "outside_part", "invalid_line", "quote_mismatch", "outside_diff", "missing_explanation"
+]
+PARSER_DROP_REASONS = frozenset(get_args(ParserDropReason))
 
 
 class LLMComment(BaseModel):
@@ -280,7 +286,7 @@ def convert_to_review_comments(
     )
     result: list[ReviewComment] = []
 
-    def rejected(reason: str) -> None:
+    def rejected(reason: ParserDropReason) -> None:
         if audit is not None:
             audit.append({"stage": "parser_drop", "reason": reason})
 

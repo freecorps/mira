@@ -468,6 +468,8 @@ def review_diagnostics(
     """Separate presentation from detection. Only aggregate counts leave the audit."""
     from collections import Counter
 
+    from mira.llm.response_parser import PARSER_DROP_REASONS
+
     locations = [c for primary in review.all_findings for c in (primary, *primary.occurrences)]
     _, score = score_findings(locations, signals, tolerance=tolerance)
     counts = Counter(
@@ -489,13 +491,7 @@ def review_diagnostics(
         elif stage == "parser_drop":
             counts["parser_drops"] += 1
             reason = item.get("reason")
-            if reason in {
-                "outside_part",
-                "invalid_line",
-                "quote_mismatch",
-                "outside_diff",
-                "missing_explanation",
-            }:
+            if reason in PARSER_DROP_REASONS:
                 counts["parser_" + reason] += 1
         elif stage in {
             "self_critique",

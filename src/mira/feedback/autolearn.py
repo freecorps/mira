@@ -117,7 +117,8 @@ def region_changed_in_diff(diff_text: str, finding: ReviewFinding) -> tuple[bool
 
     The finding's line numbers are positions at its own commit, which is the
     *source* side of a diff that starts there. Returns the file's diff text so
-    the judge can read what changed.
+    the judge can read what changed. An empty or unparseable comparison
+    returns None because providers also use empty text for unavailable history.
     """
     from mira.core.diff_parser import parse_diff
 

@@ -449,7 +449,9 @@ class AgenticToolExecutor:
         if (
             not isinstance(path, str)
             or any(p in {"", ".", ".."} for p in path.split("/"))
-            or any(ch in path for ch in "\\:*?%#\x00")
+            or any(ch in path for ch in "\\\r\n\x00")
+            or re.match(r"^[A-Za-z]:", path)
+            or (path not in self._tree_set and any(ch in path for ch in ":*?%#"))
         ):
             return "[error: expected a repository-relative file path]"
         hint = ""
