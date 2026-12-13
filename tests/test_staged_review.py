@@ -1111,6 +1111,49 @@ def test_no_contract_or_task_question_for_incidental_tokens(code):
     assert review_questions([_diff_file("a.py", 1, [code])]) == ""
 
 
+@pytest.mark.parametrize(
+    ("path", "line"),
+    [
+        ("a.py", "async def spawn(items):"),
+        ("a.py", "def gather (items):"),
+        ("a.go", "func spawn(data int) {"),
+        ("a.go", "func (s Server) gather() {"),
+        ("a.ts", "export async function spawn(items) {"),
+        ("a.js", "function gather(items) {"),
+        ("a.js", "function*spawn(items) {"),
+        ("a.rs", "pub async fn spawn(items: &str) {"),
+        ("a.py", "value = 1  # retry on timeout"),
+        ("a.go", "n := 2 // spawn()"),
+        ("a.ts", "let x = 1 /* gather() */"),
+        ("a.sql", "SELECT 1 -- retry on timeout"),
+        ("a.js", 'const text = "spawn()";'),
+    ],
+)
+def test_question_anchors_ignore_declarations_and_trailing_comments(path, line):
+    from mira.core.review_questions import review_questions
+
+    assert not review_questions([_diff_file(path, 1, [line])])
+
+
+@pytest.mark.parametrize(
+    ("path", "line"),
+    [
+        ("a.py", "async def spawn(): return await gather(tasks)"),
+        ("a.py", "n = count // 2 + spawn() # retry"),
+        ("a.ts", 'const url = "https://example.com"; spawn(); // retry'),
+        ("a.go", "func gather() { spawn() }"),
+        ("a.rs", "/* retry */ spawn(work);"),
+        ("a.py", "x = '# retry'; await asyncio.gather(*tasks)"),
+    ],
+)
+def test_question_anchors_keep_real_calls_on_mixed_lines(path, line):
+    from mira.core.review_questions import review_questions
+
+    questions = review_questions([_diff_file(path, 17, [line])])
+    assert f"{path}:17" in questions and "awaits every sibling" in questions
+    assert "timed-out attempt" not in questions
+
+
 def test_questions_bounded_and_prioritize_lifecycle_across_files():
     from mira.core.review_questions import review_questions
 
