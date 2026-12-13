@@ -153,6 +153,23 @@ def changes_since_finding(
     return lead + "\n" + rendered
 
 
+def _file_lines(reply: str, target: str) -> list[int]:
+    """Bind path:line and path#Lline to the right file, even for two citations."""
+    anchors = []
+    for match in re.finditer(r"(?<![\w./-])([\w./-]+)`?(?::|#L)(\d{1,6})\b", reply, re.I):
+        name = match[1].removeprefix("./")
+        if (target == name or target.endswith("/" + name)) and int(match[2]) > 0:
+            anchors.append(int(match[2]))
+    if anchors:
+        return anchors[:3]
+    names = mentions_in(reply).paths
+    if not names or (
+        len(names) == 1 and any(target == name or target.endswith("/" + name) for name in names)
+    ):
+        return referenced_lines(reply)
+    return []
+
+
 async def _mentioned_windows(
     provider: Any, pr_info: Any, files: list, path: str, reply: str
 ) -> list[str]:
@@ -160,7 +177,7 @@ async def _mentioned_windows(
     head = getattr(pr_info, "head_sha", "")
     if not head or not reply or not hasattr(provider, "get_file_content"):
         return []
-    paths = {f.path for f in files if not f.is_binary}
+    paths = {f.path: f for f in files if not f.is_binary}
     selected = []
     for name in sorted(mentions_in(reply).paths, key=lambda p: (-len(p), p)):
         matches = [name] if name in paths else [p for p in paths if p.endswith("/" + name)]
@@ -181,8 +198,12 @@ async def _mentioned_windows(
                 provider.get_file_content(pr_info, target, head), timeout=4
             )
             if isinstance(content, str) and content:
-                file = next(f for f in files if f.path == target)
-                centres = referenced_lines(reply) or [h.target_start for h in file.hunks[:2]]
+                # Providers return full text. Avoid splitting very large files
+                # when selecting optional windows for a reply.
+                if len(content) > 1_000_000:
+                    return f"Referenced file {target} exceeds the reply window limit. Contents not checked."
+                file = paths[target]
+                centres = _file_lines(reply, target) or [h.target_start for h in file.hunks[:2]]
                 window = numbered_windows(content, centres or [1], 20)
                 if window:
                     return f"Referenced file at {head[:12]} ({target}):\n" + window[:3000]
@@ -212,7 +233,13 @@ async def thread_code_context(
     far) adds to ``reply`` in deciding which changed files come first.
     """
     parts: list[str] = []
-    if re.search(r"\b(description|descriç[ãa]o|descricao|t[ií]tulo|title|pr body)\b", reply, re.I):
+    if re.search(
+        r"\b(?:(?:pr|mr|pull request|merge request)(?:'s)?\s+(?:description|title|body)"
+        r"|(?:description|descri[çc][aã]o|t[ií]tulo|title)\s+(?:(?:of (?:the )?|d[oa] )?(?:pr|mr|pull request|merge request))"
+        r"|(?:updated|edited|changed|fixed|atualizei|editei|alterei|corrigi)\s+(?:(?:the|a|o)\s+)?(?:description|title|descri[çc][aã]o|t[ií]tulo))\b",
+        reply,
+        re.I,
+    ):
         description = getattr(pr_info, "description", "")
         title = getattr(pr_info, "title", "")
         if isinstance(description, str) and isinstance(title, str):
@@ -226,7 +253,8 @@ async def thread_code_context(
         if head and hasattr(provider, "get_file_content"):
             content = await provider.get_file_content(pr_info, path, head)
             if isinstance(content, str) and content:
-                window = numbered_windows(content, [line, *referenced_lines(reply)], _THREAD_WINDOW)
+                centres = _file_lines(reply, path)
+                window = numbered_windows(content, [line, *centres], _THREAD_WINDOW)
                 parts.append(
                     f"File at the pull request's head ({head[:12]}), numbered:\n"
                     + window[:_MAX_THREAD_FILE_CONTEXT]
