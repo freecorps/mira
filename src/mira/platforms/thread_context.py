@@ -177,7 +177,7 @@ async def _mentioned_windows(
     head = getattr(pr_info, "head_sha", "")
     if not head or not reply or not hasattr(provider, "get_file_content"):
         return []
-    paths = {f.path for f in files if not f.is_binary}
+    paths = {f.path: f for f in files if not f.is_binary}
     selected = []
     for name in sorted(mentions_in(reply).paths, key=lambda p: (-len(p), p)):
         matches = [name] if name in paths else [p for p in paths if p.endswith("/" + name)]
@@ -198,7 +198,11 @@ async def _mentioned_windows(
                 provider.get_file_content(pr_info, target, head), timeout=4
             )
             if isinstance(content, str) and content:
-                file = next(f for f in files if f.path == target)
+                # Providers return full text. Avoid splitting very large files
+                # when selecting optional windows for a reply.
+                if len(content) > 1_000_000:
+                    return f"Referenced file {target} exceeds the reply window limit. Contents not checked."
+                file = paths[target]
                 centres = _file_lines(reply, target) or [h.target_start for h in file.hunks[:2]]
                 window = numbered_windows(content, centres or [1], 20)
                 if window:
@@ -229,7 +233,13 @@ async def thread_code_context(
     far) adds to ``reply`` in deciding which changed files come first.
     """
     parts: list[str] = []
-    if re.search(r"\b(description|descriç[ãa]o|descricao|t[ií]tulo|title|pr body)\b", reply, re.I):
+    if re.search(
+        r"\b(?:(?:pr|mr|pull request|merge request)(?:'s)?\s+(?:description|title|body)"
+        r"|(?:description|descri[çc][aã]o|t[ií]tulo|title)\s+(?:(?:of (?:the )?|d[oa] )?(?:pr|mr|pull request|merge request))"
+        r"|(?:updated|edited|changed|fixed|atualizei|editei|alterei|corrigi)\s+(?:(?:the|a|o)\s+)?(?:description|title|descri[çc][aã]o|t[ií]tulo))\b",
+        reply,
+        re.I,
+    ):
         description = getattr(pr_info, "description", "")
         title = getattr(pr_info, "title", "")
         if isinstance(description, str) and isinstance(title, str):

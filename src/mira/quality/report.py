@@ -74,7 +74,7 @@ def render_markdown(run: BacktestRun) -> str:
             "",
             "## Coverage and presentation",
             "",
-            "Signal matches use line proximity. Locations include grouped and overflow findings.",
+            "Counts are totals per variant. Matches use line proximity. Locations include grouped and overflow findings.",
             "",
             "| Variant | Matched signals (all locations) | Locations | Overflow | Grouped occurrences | Degraded parts | Degraded system passes | Missed critique batches | Ungraded drafts | Parser drops | Skipped files |",
             "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",

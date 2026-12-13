@@ -22,6 +22,7 @@ import {
   TableRow,
 } from "@/components/ui/table"
 import { api } from "@/lib/api"
+import { attentionReason, coverageRows } from "@/lib/review-coverage"
 import type {
   BacktestRun,
   EscapedBug,
@@ -357,26 +358,7 @@ function RunDetail({ run }: { run: BacktestRun }) {
   if (loading) return <Skeleton className="h-16 w-full" />
   if (error) return <p className="text-sm text-destructive">{error}</p>
   const results = data?.results ?? []
-  const flagged = new Set(
-    results
-      .filter((r) => {
-        const d = r.diagnostics
-        return (
-          r.error ||
-          r.skipped_reason ||
-          d?.unread ||
-          d?.unverified ||
-          d?.critique_timeouts_or_errors ||
-          d?.degraded ||
-          d?.degraded_system ||
-          (d?.detected_signals ?? 0) < (d?.total_signals ?? 0)
-        )
-      })
-      .map((r) => r.pr_number)
-  )
-  const visible = attentionOnly
-    ? results.filter((r) => flagged.has(r.pr_number))
-    : results
+  const { count, visible } = coverageRows(results, attentionOnly)
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -391,7 +373,7 @@ function RunDetail({ run }: { run: BacktestRun }) {
           aria-pressed={attentionOnly}
           onClick={() => setAttentionOnly(!attentionOnly)}
         >
-          Misses or coverage gaps ({flagged.size} PRs)
+          Misses or coverage gaps ({count} PRs)
         </Button>
       </div>
       <Table>
@@ -411,7 +393,11 @@ function RunDetail({ run }: { run: BacktestRun }) {
         <TableBody>
           {visible.length === 0 && (
             <TableRow>
-              <TableCell colSpan={9}>No matching PRs.</TableCell>
+              <TableCell colSpan={9}>
+                {attentionOnly
+                  ? "No matching PRs."
+                  : "No results recorded yet."}
+              </TableCell>
             </TableRow>
           )}
           {visible.map((r) => (
@@ -454,11 +440,7 @@ function RunDetail({ run }: { run: BacktestRun }) {
                 {(r.latency_ms / 1000).toFixed(1)}s
               </TableCell>
               <TableCell className="text-xs text-muted-foreground">
-                {r.error ||
-                  r.skipped_reason ||
-                  (r.diagnostics?.unverified || r.diagnostics?.unread
-                    ? "Partial"
-                    : "ok")}
+                {attentionReason(r) || "ok"}
               </TableCell>
             </TableRow>
           ))}
