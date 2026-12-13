@@ -1256,8 +1256,14 @@ def test_focused_checks_skip_runtime_type_calls_and_preserve_cleanup():
     from mira.core.review_questions import review_questions
 
     assert review_questions([_diff_file("app.py", 1, ["result = type(x)"])]) == ""
-    for declaration in ["type Item = string", "type Box<T> = {value:T}", "type Item struct {"]:
-        assert "producer" in review_questions([_diff_file("app.ts", 1, [declaration])])
+    for path, declaration in [
+        ("app.ts", "type Item = string"),
+        ("app.ts", "type Box<T> = {value:T}"),
+        ("app.go", "type Item struct {"),
+        ("app.go", "type Box[T any] struct {"),
+        ("app.go", "type Handler = func(int) error"),
+    ]:
+        assert "producer" in review_questions([_diff_file(path, 1, [declaration])])
     assert not review_questions([_diff_file("app.py", 1, ["# gather data and spawn another job"])])
     questions = review_questions(
         [_diff_file("app.py", 1, ["cache()", "schema()", "rollback()", "retry()", "release()"])]
