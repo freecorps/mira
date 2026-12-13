@@ -74,6 +74,7 @@ export type ReviewDiagnostics = Partial<
     | "system_passes"
     | "degraded_system"
     | "critique_timeouts_or_errors"
+    | "failed_part_files"
     | "missing_patch"
     | "unverified"
     | "contradicted"

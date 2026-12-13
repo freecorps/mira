@@ -495,6 +495,8 @@ def review_diagnostics(
             counts["degraded_system" if system else "degraded"] += int(bool(item.get("degraded")))
         elif stage == "stage_left_out" and item.get("what") == "Self-critique batch":
             counts["critique_timeouts_or_errors"] += 1
+        elif stage == "failed_part_files":
+            counts["failed_part_files"] += int(item.get("count", 0))
         elif stage == "parser_drop":
             counts["parser_drops"] += 1
             reason = item.get("reason")

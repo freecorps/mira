@@ -76,8 +76,8 @@ def render_markdown(run: BacktestRun) -> str:
             "",
             "Signal matches use line proximity. Locations include grouped and overflow findings.",
             "",
-            "| Variant | Matched signals (all locations) | Locations | Overflow | Grouped occurrences | Degraded parts | Degraded system passes | Missed critique batches | Ungraded drafts | Parser drops | Skipped files |",
-            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            "| Variant | Matched signals (all locations) | Locations | Overflow | Grouped occurrences | Degraded parts | Degraded system passes | Missed critique batches | Ungraded drafts | Parser drops | Skipped files | Missing patches | Files in failed parts |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
         for summary in summaries:
             d = summary.diagnostics
@@ -88,7 +88,8 @@ def render_markdown(run: BacktestRun) -> str:
                     f"| {d.get('degraded', 0)}/{d.get('parts', 0)} | "
                     f"{d.get('degraded_system', 0)}/{d.get('system_passes', 0)} | "
                     f"{d.get('critique_timeouts_or_errors', 0)} | {d.get('unverified', 0)} "
-                    f"| {d.get('parser_drops', 0)} | {d.get('unread', 0)} |"
+                    f"| {d.get('parser_drops', 0)} | {d.get('unread', 0)} | "
+                    f"{d.get('missing_patch', 0)} | {d.get('failed_part_files', 0)} |"
                 )
     pair = run.paired_summary()
     if pair is not None:

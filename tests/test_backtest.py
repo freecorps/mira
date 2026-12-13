@@ -115,6 +115,8 @@ def test_presentation_does_not_hide_detected_locations():
         comments=[shown],
         overflow_comments=[_comment("c.py", 30)],
         audit=[
+            {"stage": "failed_part_files", "count": 2},
+            {"stage": "missing_patch", "path": "sensitive"},
             {"stage": "staged_part", "chunk": 1, "degraded": True, "lookups": ["sensitive"]},
             {"stage": "staged_part", "chunk": "system", "degraded": False},
             {"stage": "stage_left_out", "what": "Self-critique batch", "error": "sensitive"},
@@ -125,6 +127,7 @@ def test_presentation_does_not_hide_detected_locations():
     counts = review_diagnostics(result, signals, 0)
     assert counts["detected_signals"] == counts["total_signals"] == 2
     assert counts["grouped"] == counts["overflow"] == 1
+    assert counts["failed_part_files"] == 2 and counts["missing_patch"] == 1
     assert counts["parts"] == counts["degraded"] == counts["critique_timeouts_or_errors"] == 1
     assert counts["system_passes"] == 1 and counts["degraded_system"] == 0
     assert "sensitive" not in str(counts)

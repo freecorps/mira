@@ -1030,8 +1030,27 @@ def test_focused_checks_skip_runtime_type_calls_and_preserve_cleanup():
     from mira.core.review_questions import review_questions
 
     assert review_questions([_diff_file("app.py", 1, ["result = type(x)"])]) == ""
-    assert "producer" in review_questions([_diff_file("app.ts", 1, ["type Item = string"])])
+    for declaration in ["type Item = string", "type Box<T> = {value:T}", "type Item struct {"]:
+        assert "producer" in review_questions([_diff_file("app.ts", 1, [declaration])])
+    assert not review_questions([_diff_file("app.py", 1, ["# gather data and spawn another job"])])
     questions = review_questions(
         [_diff_file("app.py", 1, ["cache()", "schema()", "rollback()", "retry()", "release()"])]
     )
     assert "acquired resource" in questions
+
+
+async def test_omitted_patches_preserve_an_incomplete_verification_notice_without_comments():
+    from mira.models import FileChangeType, FileDiff, PartialDiff
+
+    async def answer(messages, tools, **kw):
+        if tools[0]["function"]["name"] == "submit_critique":
+            return '{"verdicts":[]}'
+        return review_json("Suspect value").replace("x = 1", "value_0 = 0")
+
+    cfg = _engine_config(system_pass=False, focused_review=True, self_critique=True)
+    diff = PartialDiff(_diff(["src/a.py"]), (FileDiff("src/b.py", FileChangeType.ADDED),))
+    result = await ReviewEngine(config=cfg, llm=_model(answer)).review_diff(diff)
+    assert not result.comments
+    assert "omitted patches" in result.summary and "Verification incomplete" in result.summary
+    assert "No issues found" not in result.summary
+    assert result.skipped_paths == ["src/a.py", "src/b.py"]

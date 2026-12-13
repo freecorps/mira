@@ -333,6 +333,7 @@ function Coverage({ counts: d }: { counts: ReviewDiagnostics }) {
           ["Ungraded drafts", d.unverified],
           ["Skipped files", d.unread],
           ["Missing patches", d.missing_patch],
+          ["Files in failed parts", d.failed_part_files],
           ["Parser drops", d.parser_drops],
           ["Contradicted", d.contradicted],
           ["Filtered for noise", d.noise_filter],

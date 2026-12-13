@@ -247,6 +247,14 @@ def _finding_records(
     return records
 
 
+def _partial_summary(note: str, summary: str) -> str:
+    """Keep useful findings and prior coverage warnings, never a clean placeholder."""
+    text = summary.strip()
+    if not text or text in {"No issues found.", "No files to review."}:
+        return note
+    return note + "\n\n" + text
+
+
 def _audit_drop(c: ReviewComment, stage: str, reason: str = "") -> dict:
     """Audit entry for a comment removed by a pipeline stage."""
     return {
@@ -2193,7 +2201,7 @@ class ReviewEngine:
                     note = f"Partial review. The provider omitted patches for {len(paths)} file(s)."
                     if not result.reviewed_paths:
                         result.skipped_reason = note
-                    result.summary = note + ("\n\n" + result.summary if result.comments else "")
+                    result.summary = _partial_summary(note, result.summary)
             return result
         finally:
             pending_updates, self._dependency_updates_task = self._dependency_updates_task, None
@@ -3640,6 +3648,7 @@ class ReviewEngine:
                 len(chunks),
                 len(unread_paths),
             )
+            audit.append({"stage": "failed_part_files", "count": len(unread_paths)})
             # Files nobody read are skipped files, whatever stopped the read.
             # Left in `reviewed_paths` they would report a fully-covered review,
             # and coverage is what the verdict consults before it approves.
@@ -3813,7 +3822,7 @@ class ReviewEngine:
 
         if incomplete:
             note = f"Verification incomplete for {len(incomplete)} file(s). Unverified drafts were withheld."
-            summary = f"{note}\n\n{summary}" if final_comments and summary else note
+            summary = _partial_summary(note, summary)
         walkthrough = await walkthrough_task
         if walkthrough is not None and dependency_updates_task is not None:
             # Usually long finished: it started with the review. A lookup still

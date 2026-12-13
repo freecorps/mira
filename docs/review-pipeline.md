@@ -270,3 +270,27 @@ affected drafts, mark coverage incomplete and prevent automatic approval.
 A valid `plausible` grade can still support a warning under the configured
 confidence policy. The grades reflect a model's assessment of supplied
 evidence. They are not a guarantee that a bug reproduces.
+
+### Interpreting coverage
+
+A GitHub per-file fallback can list a path without a patch. The path still
+contributes evidence of existence unless it was removed. Eligible missing
+patches enter skipped coverage and suppress approval even if other parts
+succeed. Excluded files stay excluded. Files beyond the provider's list
+limit are unknown. A missing patch can also represent a binary file.
+
+A review can have several gaps at once. The summary preserves both
+verification and provider warnings. The [backtest report](backtest.md)
+counts files in failed parts separately from missing patches. Both can
+contribute to the skipped total, so these counters are not additive.
+
+### Trying the policy
+
+1. Plan an A/B replay with `mira backtest --repo owner/name --prs 12,14 --compare-focused`.
+   Check pricing and the selected PRs before adding `--confirm`.
+2. In **Review quality**, expand the run. Check same-commit matches, labelled
+   precision, partial reads, spend and latency. Inspect the actual claims on
+   changed lines before treating a match as a recovered bug.
+3. For a limited rollout, enable `review.focused_review` on staged reviews
+   with self-critique. Disable that flag to return to standard grading.
+   Coverage fixes for missing patches and thread checks apply in both modes.
