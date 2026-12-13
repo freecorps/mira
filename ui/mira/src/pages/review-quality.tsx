@@ -398,8 +398,8 @@ function RunDetail({ run }: { run: BacktestRun }) {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="max-w-prose text-xs whitespace-normal text-muted-foreground">
           Matches use line proximity. All locations include grouped occurrences
-          and overflow. Expand counts for each stage. Compare variants on
-          matching commits.
+          and overflow. Skipped files can include missing patches and failed
+          reads. Compare variants on matching commits.
         </p>
         <Button
           size="sm"

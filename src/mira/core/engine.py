@@ -39,6 +39,9 @@ from mira.core.multipass import (
 )
 from mira.core.noise_filter import confidence_floor, drop_already_posted, filter_noise
 from mira.core.passes import (
+    CLEAN_SUMMARIES,
+    NO_FILES_SUMMARY,
+    NO_ISSUES_SUMMARY,
     agentic_review_loop,
     dependency_review_pass,
     regenerate_summary,
@@ -250,7 +253,7 @@ def _finding_records(
 def _partial_summary(note: str, summary: str) -> str:
     """Keep useful findings and prior coverage warnings, never a clean placeholder."""
     text = summary.strip()
-    if not text or text in {"No issues found.", "No files to review."}:
+    if not text or text in CLEAN_SUMMARIES:
         return note
     return note + "\n\n" + text
 
@@ -2267,7 +2270,7 @@ class ReviewEngine:
         # walkthrough can surface skipped files to the user.
         patch = parse_diff(diff_text)
         if not patch.files:
-            return ReviewResult(summary="No files to review.")
+            return ReviewResult(summary=NO_FILES_SUMMARY)
 
         filtered = filter_files(
             patch.files, self.config.filter, cap_files=not self.config.review.auto_complete
@@ -3816,7 +3819,7 @@ class ReviewEngine:
                     )
             except Exception as exc:
                 logger.warning("Summary regeneration failed, using original: %s", exc)
-                summary = original_summary or "No issues found."
+                summary = original_summary or NO_ISSUES_SUMMARY
         else:
             summary = ""
 

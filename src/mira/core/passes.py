@@ -1064,6 +1064,11 @@ async def _second_look(
     return merged
 
 
+NO_ISSUES_SUMMARY = "No issues found."
+NO_FILES_SUMMARY = "No files to review."
+CLEAN_SUMMARIES = frozenset({NO_ISSUES_SUMMARY, NO_FILES_SUMMARY})
+
+
 async def regenerate_summary(
     llm: LLMProvider,
     comments: list[ReviewComment],
@@ -1084,7 +1089,7 @@ async def regenerate_summary(
     provider; otherwise one is constructed from ``load_config()``.
     """
     if not comments and not key_issues:
-        return "No issues found."
+        return NO_ISSUES_SUMMARY
 
     filed_lines = []
     for c in comments:
@@ -1118,7 +1123,7 @@ async def regenerate_summary(
         )
     except Exception as exc:
         logger.warning("Summary regen LLM call failed: %s", exc)
-        return fallback or "No issues found."
+        return fallback or NO_ISSUES_SUMMARY
 
     text = (text or "").strip()
-    return text or fallback or "No issues found."
+    return text or fallback or NO_ISSUES_SUMMARY

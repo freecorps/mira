@@ -1076,4 +1076,8 @@ async def test_omitted_patches_preserve_an_incomplete_verification_notice_withou
     assert not result.comments
     assert "omitted patches" in result.summary and "Verification incomplete" in result.summary
     assert "No issues found" not in result.summary
+    # The first file was read but its draft was never graded. Only the second
+    # file was omitted by the provider.
+    assert any(e.get("path") == "src/a.py" and e["stage"] == "unverified" for e in result.audit)
+    assert {"stage": "missing_patch", "path": "src/b.py"} in result.audit
     assert result.skipped_paths == ["src/a.py", "src/b.py"]
