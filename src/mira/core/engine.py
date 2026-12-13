@@ -3686,7 +3686,8 @@ class ReviewEngine:
         if self.config.review.include_summary:
             original_summary = " ".join(summaries) if summaries else ""
             if any(item.get("stage") == "contradicted" for item in audit):
-                original_summary = ""
+                count = len(final_comments) + len(overflow_comments)
+                original_summary = f"Review reported {count} finding(s)." if count else ""
             # Regenerate from the FINAL filed outputs so summary prose can't
             # claim issues that were dropped by the filter/critique passes.
             try:
