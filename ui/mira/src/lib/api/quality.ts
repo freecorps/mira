@@ -74,6 +74,7 @@ export type ReviewDiagnostics = Partial<
     | "system_passes"
     | "degraded_system"
     | "critique_timeouts_or_errors"
+    | "missing_patch"
     | "unverified"
     | "contradicted"
     | "parser_drops"
@@ -116,6 +117,17 @@ export interface BacktestResult {
 }
 
 export interface BacktestRun {
+  paired?: {
+    prs: number
+    excluded: number
+    signals: number
+    matched_a: number
+    matched_b: number
+    cost_a: number
+    cost_b: number
+    more: number
+    fewer: number
+  } | null
   id: string
   platform: string
   owner: string

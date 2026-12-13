@@ -90,6 +90,27 @@ def render_markdown(run: BacktestRun) -> str:
                     f"{d.get('critique_timeouts_or_errors', 0)} | {d.get('unverified', 0)} "
                     f"| {d.get('parser_drops', 0)} | {d.get('unread', 0)} |"
                 )
+    pair = run.paired_summary()
+    if pair is not None:
+        lines.extend(
+            [
+                "",
+                "### Same-commit comparison",
+                "",
+                f"{pair['prs']} paired PRs, {pair['excluded']} excluded. Only successful replays "
+                "with the same head, signals and diagnostics available on both sides qualify. "
+                "Partial reads remain in the sample.",
+            ]
+        )
+        if pair["prs"]:
+            lines.extend(
+                [
+                    "",
+                    f"All-location line matches out of {pair['signals']} signals — "
+                    f"A {pair['matched_a']} ({_usd(pair['cost_a'])}), B {pair['matched_b']} ({_usd(pair['cost_b'])}). "
+                    f"B matched more signals on {pair['more']} PRs and fewer on {pair['fewer']}.",
+                ]
+            )
     by_name = {s.variant: s for s in summaries}
     if "A" in by_name and "B" in by_name:
         a, b = by_name["A"], by_name["B"]

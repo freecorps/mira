@@ -470,7 +470,9 @@ class QualityStore:
             key = f"{result.variant}:{result.pr_number}"
             if key in diagnostics:
                 result.head_sha, result.diagnostics = diagnostics[key]
+            run.results.append(result)
             results.append(result.to_dict())
+        listing["paired"] = run.paired_summary()
         listing["results"] = results
         return listing
 

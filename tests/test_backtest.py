@@ -743,3 +743,61 @@ def test_legacy_markdown_omits_empty_coverage():
 
     run = BacktestRun(id="old", platform="github", owner="org", repo="repo", variants={"A": "old"})
     assert "Coverage and presentation" not in render_markdown(run)
+
+
+def test_paired_report_requires_identical_revision_and_labels_and_preserves_partial_reads():
+    from mira.quality.models import BacktestRun, PRBacktest, Signal
+
+    run = BacktestRun(
+        id="paired",
+        platform="github",
+        owner="acme",
+        repo="app",
+        variants={"A": "standard", "B": "focused"},
+    )
+    for number in range(1, 8):
+        a, b = [
+            PRBacktest(
+                variant=v,
+                pr_number=number,
+                head_sha="sha",
+                cost_usd=0.1,
+                signals=[Signal("human", "file.py", 1, 1)],
+                diagnostics={"total_signals": 1, "detected_signals": int(v == "B")},
+            )
+            for v in ("A", "B")
+        ]
+        if number == 1:
+            b.diagnostics["unverified"] = 1
+        elif number == 2:
+            b.head_sha = "other"
+        elif number == 3:
+            b.signals[0].path = "another.py"
+        elif number == 4:
+            a.error = "timeout"
+        elif number == 5:
+            a.skipped_reason = "budget"
+        elif number == 6:
+            a.head_sha = b.head_sha = ""
+        run.results.append(a)
+        if number != 7:
+            run.results.append(b)
+    expected = {
+        "prs": 1,
+        "excluded": 6,
+        "matched_a": 0,
+        "matched_b": 1,
+        "signals": 1,
+        "cost_a": 0.1,
+        "cost_b": 0.1,
+        "more": 1,
+        "fewer": 0,
+    }
+    assert run.paired_summary() == expected
+    assert json.loads(render_json(run))["paired"] == expected
+    assert "1 paired PRs, 6 excluded" in render_markdown(run)
+    with open_quality_store("acme", "app") as store:
+        store.save_backtest_run(run)
+        for row in run.results:
+            store.save_backtest_result(run.id, row)
+        assert store.get_backtest_run(run.id)["paired"] == expected

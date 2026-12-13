@@ -24,6 +24,7 @@ import {
 import { api } from "@/lib/api"
 import type {
   BacktestRun,
+  BacktestResult,
   EscapedBug,
   QualityScore,
   ReviewDiagnostics,
@@ -331,6 +332,7 @@ function Coverage({ counts: d }: { counts: ReviewDiagnostics }) {
           ["Missed critique batches", d.critique_timeouts_or_errors],
           ["Ungraded drafts", d.unverified],
           ["Skipped files", d.unread],
+          ["Missing patches", d.missing_patch],
           ["Parser drops", d.parser_drops],
           ["Contradicted", d.contradicted],
           ["Filtered for noise", d.noise_filter],
@@ -348,6 +350,18 @@ function Coverage({ counts: d }: { counts: ReviewDiagnostics }) {
   )
 }
 
+function attentionReason(r: BacktestResult) {
+  const d = r.diagnostics
+  if (r.error || r.skipped_reason) return r.error || r.skipped_reason
+  if (r.blocked_writes) return "Write blocked"
+  if (d?.unread || d?.unverified) return "Partial"
+  if (d?.critique_timeouts_or_errors) return "Missed critique"
+  if (d?.degraded || d?.degraded_system) return "Degraded"
+  if ((d?.detected_signals ?? 0) < (d?.total_signals ?? 0))
+    return "Missed signal"
+  return ""
+}
+
 function RunDetail({ run }: { run: BacktestRun }) {
   const [attentionOnly, setAttentionOnly] = useState(false)
   const { data, loading, error } = useAsync(
@@ -357,28 +371,46 @@ function RunDetail({ run }: { run: BacktestRun }) {
   if (loading) return <Skeleton className="h-16 w-full" />
   if (error) return <p className="text-sm text-destructive">{error}</p>
   const results = data?.results ?? []
+  const pair = data?.paired
   const flagged = new Set(
-    results
-      .filter((r) => {
-        const d = r.diagnostics
-        return (
-          r.error ||
-          r.skipped_reason ||
-          d?.unread ||
-          d?.unverified ||
-          d?.critique_timeouts_or_errors ||
-          d?.degraded ||
-          d?.degraded_system ||
-          (d?.detected_signals ?? 0) < (d?.total_signals ?? 0)
-        )
-      })
-      .map((r) => r.pr_number)
+    results.filter(attentionReason).map((r) => r.pr_number)
   )
   const visible = attentionOnly
     ? results.filter((r) => flagged.has(r.pr_number))
     : results
   return (
     <div className="space-y-3">
+      {pair && (
+        <section aria-label="Paired comparison" className="space-y-2">
+          <p className="text-sm font-medium">
+            Same-commit comparison · {pair.prs} paired PRs · {pair.excluded}{" "}
+            excluded
+          </p>
+          {pair.prs > 0 && (
+            <div className="grid gap-3 md:grid-cols-3">
+              <Stat
+                label="A · matched signals"
+                value={`${pair.matched_a} / ${pair.signals}`}
+                hint={usd(pair.cost_a) + " spent"}
+              />
+              <Stat
+                label="B · matched signals"
+                value={`${pair.matched_b} / ${pair.signals}`}
+                hint={usd(pair.cost_b) + " spent"}
+              />
+              <Stat
+                label="PRs where B matched more"
+                value={String(pair.more)}
+                hint={`Fewer matches on ${pair.fewer} PRs`}
+              />
+            </div>
+          )}
+          <p className="text-xs whitespace-normal text-muted-foreground">
+            Both runs must have the same commit and signals. Failed, skipped and
+            incomplete pairs are excluded. Partial reads still count.
+          </p>
+        </section>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="max-w-prose text-xs whitespace-normal text-muted-foreground">
           Matches use line proximity. All locations include grouped occurrences
@@ -411,7 +443,11 @@ function RunDetail({ run }: { run: BacktestRun }) {
         <TableBody>
           {visible.length === 0 && (
             <TableRow>
-              <TableCell colSpan={9}>No matching PRs.</TableCell>
+              <TableCell colSpan={9}>
+                {attentionOnly
+                  ? "No matching PRs."
+                  : "No results recorded yet."}
+              </TableCell>
             </TableRow>
           )}
           {visible.map((r) => (
@@ -454,11 +490,7 @@ function RunDetail({ run }: { run: BacktestRun }) {
                 {(r.latency_ms / 1000).toFixed(1)}s
               </TableCell>
               <TableCell className="text-xs text-muted-foreground">
-                {r.error ||
-                  r.skipped_reason ||
-                  (r.diagnostics?.unverified || r.diagnostics?.unread
-                    ? "Partial"
-                    : "ok")}
+                {attentionReason(r) || "ok"}
               </TableCell>
             </TableRow>
           ))}

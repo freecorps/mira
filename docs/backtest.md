@@ -179,3 +179,11 @@ The estimate includes an allowance for individual blocker checks. It is
 not a billing cap. Compare actual spend and latency as well as line matches,
 missed checks and skipped files. Only compare successful pairs on the same
 head. A match near a human comment can describe a different issue.
+
+The same-commit section in Markdown, JSON and the expanded dashboard run
+compares A and B on the intersection of completed, read-only replays with
+identical nonempty head SHAs, labels and available diagnostics. Results with
+degraded reads or withheld drafts still count. Removing them would reward
+a policy that gives up on difficult examples. Costs in this section cover
+only matched pairs. The run total includes all attempts with reported costs.
+The whole-run tables retain their original denominators for compatibility.
