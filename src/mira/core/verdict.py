@@ -102,7 +102,9 @@ def decide_verdict(
 
     # ── Approve path. Every guard below is a reason to stay silent instead. ──
 
-    if result.skipped_reason or any(entry.get("stage") == "unverified" for entry in result.audit):
+    if result.skipped_reason or any(
+        entry.get("stage") in {"unverified", "missing_patch"} for entry in result.audit
+    ):
         return None
 
     open_prior = [

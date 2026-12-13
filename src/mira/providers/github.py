@@ -39,11 +39,14 @@ from mira.models import (
     CommitInfo,
     ConversationMessage,
     FileChangeStat,
+    FileChangeType,
+    FileDiff,
     FileHistoryEntry,
     HumanReviewComment,
     IssueInfo,
     MergedPullRequest,
     OpenPRRef,
+    PartialDiff,
     PathAuthorship,
     PeerReviewSnapshot,
     PeerReviewThread,
@@ -422,8 +425,8 @@ class GitHubProvider(GitHubDeliveryMixin, BaseProvider):
 
         Fallback for when the .diff media type 406s (diff over GitHub's
         ~20,000-line cap). Paginates up to GitHub's 3000-file ceiling; files
-        too large for an individual patch arrive without one and are skipped
-        with a warning.
+        without individual patches are reported separately for coverage.
+        A missing patch alone cannot distinguish a large text file from a binary.
         """
         headers = {
             "Authorization": f"token {self._token}",
@@ -446,20 +449,30 @@ class GitHubProvider(GitHubDeliveryMixin, BaseProvider):
             page += 1
 
         parts: list[str] = []
-        skipped: list[str] = []
+        skipped: list[FileDiff] = []
         for f in files:
             if f.get("patch"):
                 parts.append(_file_to_diff(f))
             else:
-                skipped.append(f.get("filename", "?"))
+                status = {
+                    "removed": FileChangeType.DELETED,
+                    "added": FileChangeType.ADDED,
+                    "renamed": FileChangeType.RENAMED,
+                }.get(f.get("status", ""), FileChangeType.MODIFIED)
+                skipped.append(
+                    FileDiff(
+                        path=f["filename"], change_type=status, old_path=f.get("previous_filename")
+                    )
+                )
         if skipped:
             logger.warning(
-                "Per-file diff fallback: %d file(s) too large for individual patches, skipped in %s: %s",
+                "Per-file diff fallback: %d file(s) with no patch, skipped in %s: %s",
                 len(skipped),
                 pr_info.url,
-                ", ".join(skipped[:10]) + ("…" if len(skipped) > 10 else ""),
+                ", ".join(f.path for f in skipped[:10]) + ("…" if len(skipped) > 10 else ""),
             )
-        return "\n\n".join(parts)
+        text = "\n\n".join(parts)
+        return PartialDiff(text, tuple(skipped)) if skipped else text
 
     async def get_compare_diff(
         self,
@@ -1295,7 +1308,7 @@ class GitHubProvider(GitHubDeliveryMixin, BaseProvider):
 
     async def get_file_content(self, pr_info: PRInfo, path: str, ref: str) -> str:
         """Fetch file content at a specific ref via the REST API."""
-        url = f"{_GITHUB_API_URL}/repos/{pr_info.owner}/{pr_info.repo}/contents/{path}"
+        url = f"{_GITHUB_API_URL}/repos/{pr_info.owner}/{pr_info.repo}/contents/{quote(path, safe='/')}"
         headers = {
             "Authorization": f"token {self._token}",
             "Accept": "application/vnd.github.v3+json",
@@ -1309,8 +1322,13 @@ class GitHubProvider(GitHubDeliveryMixin, BaseProvider):
                 )
                 resp.raise_for_status()
                 data = resp.json()
-                content = data.get("content", "")
-                return base64.b64decode(content).decode("utf-8")
+                if (
+                    not isinstance(data, dict)
+                    or data.get("encoding", "base64") != "base64"
+                    or not isinstance(data.get("content"), str)
+                ):
+                    raise ProviderError("File content unavailable in the contents response")
+                return base64.b64decode(data["content"]).decode("utf-8")
 
         try:
             return await _fetch()

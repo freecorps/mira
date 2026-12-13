@@ -111,6 +111,7 @@ from mira.models import (
     FileDiff,
     KeyIssue,
     OverlapFinding,
+    PartialDiff,
     PRFingerprint,
     PRInfo,
     ReviewChunk,
@@ -1336,6 +1337,9 @@ class ReviewEngine:
             thread_task.cancel()
             raise
 
+        # An incremental comparison must not hide holes in the full PR.
+        if isinstance(full_diff_text, PartialDiff) and diff_text is not full_diff_text:
+            diff_text = PartialDiff(diff_text, full_diff_text.omitted)
         self.last_full_diff = full_diff_text
         self.last_walkthrough_covers_pr = diff_text == full_diff_text and not is_review_rest
         self.last_review_had_changes = bool(diff_text.strip())
@@ -2165,7 +2169,7 @@ class ReviewEngine:
         ``existing_comments`` and ``resolved_threads``.
         """
         try:
-            return await self._review_diff_body(
+            result = await self._review_diff_body(
                 diff_text,
                 pr_title=pr_title,
                 pr_description=pr_description,
@@ -2176,6 +2180,21 @@ class ReviewEngine:
                 team_conventions=team_conventions,
                 threads_source=threads_source,
             )
+            if isinstance(diff_text, PartialDiff):
+                # Apply normal exclusions even when every patch was omitted.
+                missing = filter_files(list(diff_text.omitted), self.config.filter, cap_files=False)
+                paths = {f.path for f in missing}.difference(result.reviewed_paths)
+                if paths:
+                    result.skipped_paths = sorted(paths.union(result.skipped_paths))
+                    result.total_paths = list(dict.fromkeys([*result.total_paths, *sorted(paths)]))
+                    result.audit.extend(
+                        {"stage": "missing_patch", "path": p} for p in sorted(paths)
+                    )
+                    note = f"Partial review. The provider omitted patches for {len(paths)} file(s)."
+                    if not result.reviewed_paths:
+                        result.skipped_reason = note
+                    result.summary = note + ("\n\n" + result.summary if result.comments else "")
+            return result
         finally:
             pending_updates, self._dependency_updates_task = self._dependency_updates_task, None
             if pending_updates is not None and not pending_updates.done():
@@ -2791,6 +2810,8 @@ class ReviewEngine:
 
         # Include paths outside this part, even those excluded by review filters.
         changed_paths_at_head = changed_at_head(patch.files)
+        if isinstance(diff_text, PartialDiff):
+            changed_paths_at_head.update(changed_at_head(diff_text.omitted))
         present_paths = changed_paths_at_head.union(self._agentic_repo_tree)
         path_manifest = manifest(changed_paths_at_head) if len(chunks) > 1 else ""
 

@@ -399,6 +399,15 @@ class BacktestRunner:
             result.error = entry.error
             return result
         if not entry.diff_text.strip():
+            from mira.models import PartialDiff
+
+            if isinstance(entry.diff_text, PartialDiff) and entry.diff_text.omitted:
+                result.skipped_reason = "No individual patches available"
+                result.diagnostics = {
+                    "missing_patch": len(entry.diff_text.omitted),
+                    "unread": len(entry.diff_text.omitted),
+                }
+                return result
             result.skipped_reason = "empty diff"
             return result
 
@@ -505,6 +514,7 @@ def review_diagnostics(
             "noise_filter",
             "contradicted",
             "unverified",
+            "missing_patch",
         }:
             counts[stage] += 1
     return dict(counts)

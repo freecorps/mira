@@ -276,3 +276,9 @@ def test_incomplete_evidence_stays_silent_even_with_relaxed_coverage():
     config = _config(mode="approve", require_all_files_reviewed=False)
     result = _result(audit=[{"stage": "unverified"}])
     assert decide_verdict(result, config, _pr(), "mira") is None
+
+
+def test_missing_patch_prevents_automatic_approval():
+    cfg = _config(mode="approve", require_all_files_reviewed=False)
+    result = _result(audit=[{"stage": "missing_patch", "path": "app.py"}])
+    assert decide_verdict(result, cfg, _pr(), "mira") is None

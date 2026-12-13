@@ -82,6 +82,21 @@ class FileDiff:
         return self.added_lines + self.deleted_lines
 
 
+class PartialDiff(str):
+    """Unified diff with provider-reported omissions, scoped to this fetch.
+
+    Existing text consumers only see actual hunks. Keep the metadata on
+    the response so concurrent fetches cannot overwrite one another.
+    """
+
+    omitted: tuple[FileDiff, ...]
+
+    def __new__(cls, text: str, omitted: tuple[FileDiff, ...] = ()) -> PartialDiff:
+        value = super().__new__(cls, text)
+        value.omitted = omitted
+        return value
+
+
 @dataclass
 class PatchSet:
     """A collection of file diffs representing a PR's changes."""

@@ -1003,3 +1003,24 @@ async def test_directed_questions_are_part_of_the_first_read_only_when_enabled(e
     await ReviewEngine(config=cfg, llm=_model(answer)).review_diff(diff)
     assert len(prompts) == 1
     assert ("awaits every sibling" in prompts[0]) is enabled
+
+
+@pytest.mark.parametrize("has_patch", [True, False])
+async def test_omitted_patches_are_counted_even_when_no_hunks_survive(has_patch):
+    from mira.models import FileChangeType, FileDiff, PartialDiff
+
+    cfg = _engine_config(system_pass=False)
+    cfg.filter.exclude_patterns = ["*.log"]
+    files = tuple(FileDiff(p, FileChangeType.ADDED) for p in ["src/missing.py", "hidden.log"])
+    diff = PartialDiff(_diff(["src/a.py"]) if has_patch else "", files)
+
+    async def answer(messages, tools, **kw):
+        return review_json()
+
+    result = await ReviewEngine(config=cfg, llm=_model(answer)).review_diff(diff)
+    assert result.skipped_paths == ["src/missing.py"]
+    assert len(result.total_paths) == 1 + int(has_patch)
+    assert result.reviewed_files == int(has_patch)
+    assert "omitted patches" in result.summary
+    assert bool(result.skipped_reason) is not has_patch
+    assert {"stage": "missing_patch", "path": "src/missing.py"} in result.audit
