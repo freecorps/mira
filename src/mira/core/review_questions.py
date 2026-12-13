@@ -51,6 +51,8 @@ _RULES = [(re.compile(r"\b(?:" + check.tokens + r")\b", re.I), check) for check 
 # single-line heuristic, not a parser for multi-line literals or comments.
 _QUOTED = r""""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`"""
 _HASH_COMMENTS = re.compile(_QUOTED + r"|#.*")
+# Perl's $#items is the last array index. A later # can still start a comment.
+_PERL_COMMENTS = re.compile(_QUOTED + r"|(?<!\$)#.*")
 _SLASH_COMMENTS = re.compile(_QUOTED + r"|//.*|/\*.*?(?:\*/|$)")
 _MIXED_COMMENTS = re.compile(_SLASH_COMMENTS.pattern + r"|#.*")
 _DASH_COMMENTS = re.compile(_QUOTED + r"|--.*|/\*.*?(?:\*/|$)")
@@ -61,7 +63,9 @@ _DECLARATION = re.compile(
 
 
 def _non_code(language: str) -> re.Pattern[str]:
-    if language in {"python", "ruby", "bash", "zsh", "yaml", "toml", "r", "elixir", "perl"}:
+    if language == "perl":
+        return _PERL_COMMENTS
+    if language in {"python", "ruby", "bash", "zsh", "yaml", "toml", "r", "elixir"}:
         return _HASH_COMMENTS
     if language in {"php", "terraform"}:
         return _MIXED_COMMENTS
