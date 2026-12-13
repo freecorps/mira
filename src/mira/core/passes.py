@@ -971,12 +971,18 @@ def _unique_grades(verdicts: list) -> list[dict]:
     grades: dict[int, dict] = {}
     repeated: set[int] = set()
     for v in verdicts:
-        if not isinstance(v, dict) or type(v.get("index")) is not int:
+        if not isinstance(v, dict):
             continue
-        idx = v["index"]
+        idx = v.get("index")
+        # Some tool adapters stringify integers. Normalize before checking
+        # duplicates so a mixed pair like 0 and "0" cannot prove a claim.
+        if isinstance(idx, str) and len(idx) <= 9 and idx.isascii() and idx.isdecimal():
+            idx = int(idx)
+        if type(idx) is not int or idx < 0:
+            continue
         if idx in grades:
             repeated.add(idx)
-        grades[idx] = v
+        grades[idx] = {**v, "index": idx}
     return [
         v
         for i, v in grades.items()
