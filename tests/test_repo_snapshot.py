@@ -156,6 +156,23 @@ class TestSnapshotSourceFetcher:
         assert provider.get_file_content.await_args.args[-1] == "abc123"
         await source.aclose()
 
+    async def test_repeated_unknown_reads_back_off_then_recover(self, monkeypatch):
+        from mira.index.context import ProviderSourceFetcher
+
+        clock = MagicMock()
+        clock.monotonic.return_value = 50
+        monkeypatch.setattr("mira.index.context.time", clock)
+        provider = self._provider(None)
+        provider.get_file_content = AsyncMock(side_effect=[TimeoutError(), None, "recovered"])
+        fetcher = ProviderSourceFetcher(provider, _pr(), "abc")
+        for _ in range(5):
+            assert await fetcher.fetch("x.py") is None
+        assert provider.get_file_content.await_count == 2
+        clock.monotonic.return_value = 81
+        assert await fetcher.fetch("x.py") == "recovered"
+        assert await fetcher.fetch("x.py") == "recovered"
+        assert provider.get_file_content.await_count == 3
+
     async def test_path_the_archive_left_out_is_read_from_the_api(self):
         """`git archive` drops `export-ignore` paths and symlinks."""
         provider = self._provider(RepoSnapshot(files={"a.py": "a"}, paths={"a.py"}))

@@ -612,10 +612,23 @@ async def test_thread_never_guesses_between_duplicate_basenames_or_fetches_arbit
         return_value=_file_diff("a/lib.py", "a", "b") + _file_diff("b/lib.py", "a", "b")
     )
     provider.get_file_content = AsyncMock(return_value="app()")
+    pr = _pr()
     await thread_code_context(
-        provider, _pr(), "app.py", 1, reply="lib.py, ../../outside.py or src/secret.py"
+        provider, pr, "app.py", 1, reply="lib.py, ../../outside.py or src/secret.py"
     )
-    assert provider.get_file_content.await_count == 1
+    provider.get_file_content.assert_awaited_once_with(pr, "app.py", "head2")
+
+
+async def test_code_field_names_do_not_request_pr_metadata():
+    pr = _pr()
+    pr.description = "context unrelated to this code"
+    provider = MagicMock()
+    provider.get_file_content = AsyncMock(return_value="return title()")
+    provider.get_pr_diff = AsyncMock(return_value="")
+    text = await thread_code_context(
+        provider, pr, "app.py", 1, reply="title() reads description from the database"
+    )
+    assert pr.description not in text
 
 
 async def test_metadata_is_bounded_and_available_without_push():
