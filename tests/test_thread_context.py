@@ -605,11 +605,12 @@ async def test_unavailable_file_leaves_only_its_threads_unchecked():
     provider.resolve_threads.assert_awaited_once_with(pr, ["C"])
 
 
-async def test_all_unavailable_files_skip_verification_and_resolution():
+@pytest.mark.parametrize("response", [TimeoutError(), "", None])
+async def test_all_unavailable_files_skip_verification_and_resolution(response, caplog):
     threads = [UnresolvedThread(thread_id="T", path="a.py", line=1, body="bug")]
     provider = MagicMock()
     provider.get_unresolved_bot_threads = AsyncMock(return_value=threads)
-    provider.get_file_content = AsyncMock(side_effect=TimeoutError())
+    provider.get_file_content = AsyncMock(side_effect=[response])
     llm = MagicMock()
     assert await resolve_verified_threads(provider, llm, _pr(), "mira", False) == (
         0,
@@ -617,6 +618,7 @@ async def test_all_unavailable_files_skip_verification_and_resolution():
         threads,
         [],
     )
+    assert "Unable to verify threads on a.py" in caplog.text
     llm.generate_object.assert_not_called()
     provider.resolve_threads.assert_not_called()
 

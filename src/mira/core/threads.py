@@ -167,6 +167,7 @@ async def resolve_verified_threads(
             continue
         if not isinstance(content, str) or not content:
             # Some providers also return empty text for a failed request.
+            logger.warning("Unable to verify threads on %s: empty or invalid file content", path)
             continue
         lines = content.splitlines()
         if len(lines) <= _MAX_FULL_FILE_LINES:
