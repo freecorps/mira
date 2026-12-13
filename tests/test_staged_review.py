@@ -835,3 +835,66 @@ async def test_lookups_cut_by_the_deadline_are_stopped_before_it_returns():
 
     await run_lookups(Slow(), [("read_file", {"path": "a"})], seconds=0.05)
     assert stopped.is_set()
+
+
+async def test_file_absence_is_checked_across_parts(monkeypatch):
+    import mira.core.engine as module
+    from mira.models import ReviewChunk
+
+    monkeypatch.setattr(
+        module, "chunk_files", lambda files, **kw: [ReviewChunk([f]) for f in files]
+    )
+    seen = []
+
+    async def answer(messages, tools, **kw):
+        seen.append(str(messages))
+        return json.dumps(
+            {
+                "comments": [
+                    {
+                        "path": "src/build.py",
+                        "line": 1,
+                        "title": "Bench entry point file does not exist",
+                        "body": "It bundles `src/runner.py`, but that file does not exist in the repository.",
+                        "confidence": 0.99,
+                        "severity": "blocker",
+                        "category": "bug",
+                    },
+                    {
+                        "path": "src/build.py",
+                        "line": 2,
+                        "title": "Wrong export",
+                        "body": "`src/runner.py` is missing a required export.",
+                        "confidence": 0.99,
+                        "severity": "warning",
+                        "category": "bug",
+                    },
+                ]
+            }
+        )
+
+    config = _engine_config(system_pass=False)
+    result = await ReviewEngine(config=config, llm=_model(answer)).review_diff(
+        _diff(["src/build.py", "src/runner.py"])
+    )
+    assert [c.title for c in result.comments] == ["Wrong export"]
+    assert any(a["stage"] == "contradicted" for a in result.audit)
+    assert all("src/runner.py" in m and "src/build.py" in m for m in seen)
+
+
+async def test_exact_paths_do_not_include_old_or_deleted_names():
+    from mira.core.file_evidence import changed_at_head, contradicted_path
+    from mira.models import FileChangeType, FileDiff, ReviewComment, Severity
+
+    present = changed_at_head(
+        [
+            FileDiff("new/file.py", FileChangeType.RENAMED, old_path="old/file.py"),
+            FileDiff("removed.py", FileChangeType.DELETED),
+        ]
+    )
+    assert present == {"new/file.py"}
+    for path in ("old/file.py", "removed.py", "new/File.py", "new/file.py"):
+        c = ReviewComment(
+            "x.py", 1, None, Severity.WARNING, "bug", "Broken import", f"`{path}` não existe.", 0.9
+        )
+        assert bool(contradicted_path(c, present)) == (path in present)

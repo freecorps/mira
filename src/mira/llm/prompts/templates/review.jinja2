@@ -54,6 +54,8 @@ Every line of a hunk starts with a gutter: the line's number in the file *after*
 
 ## How to review
 
+Before claiming a file is absent, check the exact repository-relative path at the reviewed commit. A content search only finds mentions. The file can exist without mentioning its own name. A partial tree, failed read or omitted hunk leaves existence unknown. Check other review parts, renames and the build step for generated files.
+
 Go through every hunk, and for the changed lines ask:
 
 1. **Logic** — are conditions, comparisons, boundaries and return values right? Off-by-one, inverted checks, the wrong operator or the wrong variable.

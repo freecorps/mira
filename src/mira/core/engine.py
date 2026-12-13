@@ -23,6 +23,7 @@ from mira.core.dependencies import discover_dependencies
 from mira.core.diff_parser import parse_diff
 from mira.core.enclosing import build_enclosing_context
 from mira.core.ensemble import merge_ensemble_runs
+from mira.core.file_evidence import changed_at_head, contradicted_path, manifest
 from mira.core.file_filter import filter_files
 from mira.core.grouping import cap_comments, prune_group
 from mira.core.multipass import (
@@ -2784,12 +2785,26 @@ class ReviewEngine:
             assert first is not None
             return voted.kept, first[1], first[2]
 
+        # Include paths outside this part, even those excluded by review filters.
+        changed_paths_at_head = changed_at_head(patch.files)
+        present_paths = changed_paths_at_head.union(self._agentic_repo_tree)
+        path_manifest = manifest(changed_paths_at_head) if len(chunks) > 1 else ""
+
+        def _consistent(comments: list[ReviewComment]) -> list[ReviewComment]:
+            def keep(comment: ReviewComment) -> bool:
+                if contradicted_path(comment, present_paths):
+                    audit.append(_audit_drop(comment, "contradicted", "path exists at head"))
+                    return False
+                return True
+
+            return [kept for c in comments if (kept := prune_group(c, keep)) is not None]
+
         def _make_executor() -> Any:
             from mira.llm.agentic_tools import AgenticToolExecutor
 
             return AgenticToolExecutor(
                 source_fetcher=self._agentic_source_fetcher,  # type: ignore[arg-type]
-                repo_tree=list(self._agentic_repo_tree),
+                repo_tree=sorted(present_paths) if self._agentic_repo_tree else [],
                 graph_tools=review_graph is not None,
                 code_graph=review_graph,
                 index_search=self._index_search(),
@@ -2839,7 +2854,7 @@ class ReviewEngine:
                 enclosing: str = "",
                 files: list | None = None,
             ) -> list[dict[str, str]]:
-                shared = "\n\n".join(p for p in (code_context_block, part) if p)
+                shared = "\n\n".join(p for p in (code_context_block, path_manifest, part) if p)
                 return build_review_prompt(
                     files=chunk.files if files is None else files,
                     config=self.config,
@@ -3177,7 +3192,7 @@ class ReviewEngine:
 
         async def _verify_part(idx: int, comments: list[ReviewComment]) -> list[ReviewComment]:
             """A staged part's findings, filtered and verified the moment the part lands."""
-            drafted = [classify_severity(c) for c in comments]
+            drafted = [classify_severity(c) for c in _consistent(comments)]
             kept = filter_noise(
                 drafted,
                 self.config.filter,
@@ -3573,7 +3588,7 @@ class ReviewEngine:
             audit.append({"stage": "drafted", "chunk": "system", "count": len(system_comments)})
             all_comments.extend(system_comments)
 
-        all_comments = [classify_severity(c) for c in all_comments]
+        all_comments = [classify_severity(c) for c in _consistent(all_comments)]
 
         # The cap waits until after self-critique (see `_cap`): a finding past
         # it is kept and listed, so it is graded like the ones posted.
@@ -3670,6 +3685,8 @@ class ReviewEngine:
 
         if self.config.review.include_summary:
             original_summary = " ".join(summaries) if summaries else ""
+            if any(item.get("stage") == "contradicted" for item in audit):
+                original_summary = ""
             # Regenerate from the FINAL filed outputs so summary prose can't
             # claim issues that were dropped by the filter/critique passes.
             try:

@@ -35,7 +35,7 @@ from mira.index.code_graph import (
     repo_snapshot,
     select_candidates,
 )
-from mira.index.context import SourceFetcher
+from mira.index.context import SnapshotSourceFetcher, SourceFetcher
 
 if TYPE_CHECKING:
     from mira.index._store_shared import IndexMatch
@@ -89,7 +89,7 @@ GREP_REPO_TOOL = {
             "already know the file path. Returns up to 30 matching paths (path "
             "search) or up to 30 line-level hits (content search), each with its "
             "line number. The result says how many files were searched, so a miss "
-            "over the whole repository means the pattern really is absent."
+            "over the whole repository concerns content only. Use path_only or read_file to check existence."
         ),
         "parameters": {
             "type": "object",
@@ -446,23 +446,31 @@ class AgenticToolExecutor:
     async def _read_file(
         self, path: str, start_line: int | None = None, end_line: int | None = None
     ) -> str:
-        # Don't waste tokens hunting for files we know don't exist.
+        if (
+            not isinstance(path, str)
+            or any(p in {"", ".", ".."} for p in path.split("/"))
+            or any(ch in path for ch in "\\:*?%#\x00")
+        ):
+            return "[error: expected a repository-relative file path]"
+        hint = ""
         if self.repo_tree and path not in self._tree_set:
             name = path.rsplit("/", 1)[-1].lower()
             close = [p for p in self.repo_tree if path.lower() in p.lower()][:5] or [
                 p for p in self.repo_tree if p.lower().endswith("/" + name)
             ][:5]
             hint = f" Did you mean: {', '.join(close)}?" if close else ""
-            return f"[file not found at PR head: `{path}`.{hint}]"
 
-        if path in self._content_cache:
-            content = self._content_cache[path]
-        else:
-            content = await self.source_fetcher.fetch(path)
-            self._content_cache[path] = content
-
+        content = self._content_cache.get(path)
         if content is None:
-            return f"[failed to read `{path}`]"
+            if isinstance(self.source_fetcher, SnapshotSourceFetcher):
+                content = await self.source_fetcher.fetch_exact(path)
+            else:
+                content = await self.source_fetcher.fetch(path)
+            if content is None:
+                return f"[file not found in available evidence or unreadable: {path}. Existence unknown.{hint}]"
+            self._content_cache[path] = content
+        if not content:
+            return f"[empty file at PR head: {path}]"
 
         lines = content.split("\n")
         if start_line is not None or end_line is not None:

@@ -58,14 +58,14 @@ class ProviderSourceFetcher:
         self._pending[path] = future
         try:
             content = await self._provider.get_file_content(self._pr_info, path, self._ref)
-            self._cache[path] = content if content else None
+            if isinstance(content, str):
+                self._cache[path] = content
         except Exception as exc:
             logger.debug("Failed to fetch source for %s: %s", path, exc)
-            self._cache[path] = None
         finally:
             self._pending.pop(path, None)
             future.set_result(self._cache.get(path))
-        return self._cache[path]
+        return self._cache.get(path)
 
 
 # Repositories whose archive could not be had (too big, refused, too slow),
@@ -311,6 +311,13 @@ class SnapshotSourceFetcher:
                     return None
             # In the commit but held back (size, vendored, binary). The API
             # still answers for a text file that was only too big to keep.
+        return await self._api.fetch(path)
+
+    async def fetch_exact(self, path: str) -> str | None:
+        """An explicit lookup can recover a path omitted by both archive and tree."""
+        snap = await self._for_read()
+        if snap is not None and path in snap.files:
+            return snap.files[path]
         return await self._api.fetch(path)
 
     async def _platform_paths(self) -> set[str] | None:

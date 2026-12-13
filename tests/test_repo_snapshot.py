@@ -141,6 +141,21 @@ class TestSnapshotSourceFetcher:
         provider.get_repo_tree.assert_awaited_once()
         provider.get_repo_snapshot.assert_awaited_once()
 
+    async def test_explicit_read_recovers_partial_tree_then_retries_transient_failure(self):
+        from mira.llm.agentic_tools import AgenticToolExecutor
+
+        provider = self._provider(RepoSnapshot(files={"a.py": "a"}, paths={"a.py"}))
+        provider.get_file_content = AsyncMock(side_effect=[TimeoutError(), ""])
+        source = SnapshotSourceFetcher(provider, _pr(), "abc123")
+        tools = AgenticToolExecutor(source, ["a.py"])
+        args = {"path": "omitted.py"}
+        assert "unknown" in await tools.execute("read_file", args)
+        assert "empty file" in await tools.execute("read_file", args)
+        assert "empty file" in await tools.execute("read_file", args)
+        assert provider.get_file_content.await_count == 2
+        assert provider.get_file_content.await_args.args[-1] == "abc123"
+        await source.aclose()
+
     async def test_path_the_archive_left_out_is_read_from_the_api(self):
         """`git archive` drops `export-ignore` paths and symlinks."""
         provider = self._provider(RepoSnapshot(files={"a.py": "a"}, paths={"a.py"}))
