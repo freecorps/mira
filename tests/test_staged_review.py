@@ -1024,3 +1024,14 @@ async def test_omitted_patches_are_counted_even_when_no_hunks_survive(has_patch)
     assert "omitted patches" in result.summary
     assert bool(result.skipped_reason) is not has_patch
     assert {"stage": "missing_patch", "path": "src/missing.py"} in result.audit
+
+
+def test_focused_checks_skip_runtime_type_calls_and_preserve_cleanup():
+    from mira.core.review_questions import review_questions
+
+    assert review_questions([_diff_file("app.py", 1, ["result = type(x)"])]) == ""
+    assert "producer" in review_questions([_diff_file("app.ts", 1, ["type Item = string"])])
+    questions = review_questions(
+        [_diff_file("app.py", 1, ["cache()", "schema()", "rollback()", "retry()", "release()"])]
+    )
+    assert "acquired resource" in questions

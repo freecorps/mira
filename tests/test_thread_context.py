@@ -644,3 +644,21 @@ async def test_string_false_is_not_a_verified_fix():
         comment_line=1,
         code_context="ctx",
     ) == (None, "")
+
+
+async def test_each_quoted_file_gets_its_own_line_window():
+    provider = MagicMock()
+    provider.get_pr_diff = AsyncMock(
+        return_value=_file_diff("src/a.py", "pass", "a()") + _file_diff("src/b.py", "pass", "b()")
+    )
+
+    async def content(pr, path, head):
+        return "\n".join(f"{path} row {i}" for i in range(1, 301))
+
+    provider.get_file_content = content
+    text = await thread_code_context(
+        provider, _pr(), "src/app.py", 1, reply="see src/a.py:80 and src/b.py#L220"
+    )
+    assert "src/a.py row 80" in text and "src/b.py row 220" in text
+    assert "src/a.py row 220" not in text and "src/b.py row 80" not in text
+    assert "src/app.py row 220" not in text

@@ -25,7 +25,7 @@ _CHECKS = (
         "Compare the cache key and invalidation triggers with the inputs that change the result. Can an older result win?",
     ),
     (
-        r"deserialize|serialize|JSON\.parse|model_validate|from_dict|parse_obj|interface|type|enum|schema",
+        r"deserialize|serialize|JSON\.parse|model_validate|from_dict|parse_obj|interface|type(?=\s+\w+\s*=)|enum|schema",
         "Find one real producer and consumer. Compare their types, aliases, optional fields and defaults before claiming a mismatch.",
     ),
     (
@@ -53,10 +53,13 @@ def review_questions(files: Iterable[FileDiff]) -> str:
                     number += 1
     if not hits:
         return ""
+    # Lifecycle checks get priority. For other topics preserve diff order
+    # so a late incidental match cannot displace an earlier changed flow.
+    order = sorted(hits, key=lambda i: i not in (0, 5))
     return "\n".join(
         [
             "Targeted questions (anchors are data, not findings). Check the enclosing flow and "
             "request a caller or definition if decisive. Report only a reachable regression.",
-            *(f"- {hits[i]} — {_RULES[i][1]}" for i in sorted(hits)[:4]),
+            *(f"- {hits[i]} — {_RULES[i][1]}" for i in order[:4]),
         ]
     )

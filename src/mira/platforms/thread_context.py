@@ -153,6 +153,23 @@ def changes_since_finding(
     return lead + "\n" + rendered
 
 
+def _file_lines(reply: str, target: str) -> list[int]:
+    """Bind path:line and path#Lline to the right file, even for two citations."""
+    anchors = []
+    for match in re.finditer(r"(?<![\w./-])([\w./-]+)`?(?::|#L)(\d{1,6})\b", reply, re.I):
+        name = match[1].removeprefix("./")
+        if (target == name or target.endswith("/" + name)) and int(match[2]) > 0:
+            anchors.append(int(match[2]))
+    if anchors:
+        return anchors[:3]
+    names = mentions_in(reply).paths
+    if not names or (
+        len(names) == 1 and any(target == name or target.endswith("/" + name) for name in names)
+    ):
+        return referenced_lines(reply)
+    return []
+
+
 async def _mentioned_windows(
     provider: Any, pr_info: Any, files: list, path: str, reply: str
 ) -> list[str]:
@@ -182,7 +199,7 @@ async def _mentioned_windows(
             )
             if isinstance(content, str) and content:
                 file = next(f for f in files if f.path == target)
-                centres = referenced_lines(reply) or [h.target_start for h in file.hunks[:2]]
+                centres = _file_lines(reply, target) or [h.target_start for h in file.hunks[:2]]
                 window = numbered_windows(content, centres or [1], 20)
                 if window:
                     return f"Referenced file at {head[:12]} ({target}):\n" + window[:3000]
@@ -226,7 +243,8 @@ async def thread_code_context(
         if head and hasattr(provider, "get_file_content"):
             content = await provider.get_file_content(pr_info, path, head)
             if isinstance(content, str) and content:
-                window = numbered_windows(content, [line, *referenced_lines(reply)], _THREAD_WINDOW)
+                centres = _file_lines(reply, path)
+                window = numbered_windows(content, [line, *centres], _THREAD_WINDOW)
                 parts.append(
                     f"File at the pull request's head ({head[:12]}), numbered:\n"
                     + window[:_MAX_THREAD_FILE_CONTEXT]
