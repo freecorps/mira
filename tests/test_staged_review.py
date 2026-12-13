@@ -873,10 +873,12 @@ async def test_file_absence_is_checked_across_parts(monkeypatch):
             }
         )
 
-    config = _engine_config(system_pass=False)
+    monkeypatch.setattr(module, "regenerate_summary", AsyncMock(side_effect=TimeoutError()))
+    config = _engine_config(system_pass=False, include_summary=True)
     result = await ReviewEngine(config=config, llm=_model(answer)).review_diff(
         _diff(["src/build.py", "src/runner.py"])
     )
+    assert result.summary == "Review reported 1 finding(s)."
     assert [c.title for c in result.comments] == ["Wrong export"]
     assert any(a["stage"] == "contradicted" for a in result.audit)
     assert all("src/runner.py" in m and "src/build.py" in m for m in seen)
