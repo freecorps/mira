@@ -272,6 +272,10 @@ and `"0"` are ambiguous. A failed batch withholds only its own drafts.
 Unverified drafts from side passes remain in the audit, but only selected
 files can move from reviewed to skipped.
 
+If the critique budget has already expired, Mira records every pending
+model draft as unverified, including warnings. Only deterministic OSV
+matches bypass this check. The affected review cannot auto-approve.
+
 Missing, malformed or repeated grades and timed-out checks withhold the
 affected drafts, mark coverage incomplete and prevent automatic approval.
 A valid `plausible` grade can still support a warning under the configured
