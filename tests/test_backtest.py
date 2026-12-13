@@ -126,6 +126,7 @@ def test_presentation_does_not_hide_detected_locations():
     assert counts["detected_signals"] == counts["total_signals"] == 2
     assert counts["grouped"] == counts["overflow"] == 1
     assert counts["parts"] == counts["degraded"] == counts["critique_timeouts_or_errors"] == 1
+    assert counts["system_passes"] == 1 and counts["degraded_system"] == 0
     assert "sensitive" not in str(counts)
 
 
@@ -694,3 +695,51 @@ async def test_concurrent_workers_reserve_spend_before_reviewing() -> None:
     run = await runner.run(plan)
     assert len(started) == 1
     assert run.status == "stopped"
+
+
+def test_focused_variants_hold_the_model_and_settings_constant():
+    from mira.quality.backtest import estimate_review_cost, focused_variants
+
+    config = MiraConfig()
+    config.review.self_critique = False
+    config.review.focused_review = True
+    a, b = focused_variants(config)
+    assert a.config.review.pipeline == b.config.review.pipeline == "staged"
+    assert a.config.review.self_critique and b.config.review.self_critique
+    assert not a.config.review.focused_review and b.config.review.focused_review
+    assert estimate_review_cost(8000, b.config) > estimate_review_cost(8000, a.config)
+    b.config.review.focused_review = False
+    assert a.config == b.config
+    assert config.review.focused_review and not config.review.self_critique
+
+
+def test_compare_focused_cli_plans_both_arms_without_model_calls(monkeypatch):
+    from mira.cli import main
+
+    provider = _ab_provider()
+    monkeypatch.setattr("mira.quality.cli._provider", lambda platform, token: provider)
+    args = [
+        "backtest",
+        "--repo",
+        "acme/app",
+        "--prs",
+        "1",
+        "--token",
+        "t",
+        "--compare-focused",
+        "--no-save",
+    ]
+    result = CliRunner().invoke(main, args)
+    assert result.exit_code == 0, result.output
+    assert "standard" in result.output and "focused" in result.output
+    assert "2 configuration(s)" in result.output and not provider.writes
+    conflict = CliRunner().invoke(main, [*args, "--compare-passes"])
+    assert conflict.exit_code == 2 and "cannot be combined" in conflict.output
+
+
+def test_legacy_markdown_omits_empty_coverage():
+    from mira.quality.models import BacktestRun
+    from mira.quality.report import render_markdown
+
+    run = BacktestRun(id="old", platform="github", owner="org", repo="repo", variants={"A": "old"})
+    assert "Coverage and presentation" not in render_markdown(run)

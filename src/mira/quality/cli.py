@@ -111,6 +111,11 @@ def _logging(verbose: bool) -> None:
 @click.option("--output", "output_path", default=None, help="Write the report to this file")
 @click.option("--no-save", is_flag=True, help="Do not store the run for the dashboard")
 @click.option(
+    "--compare-focused",
+    is_flag=True,
+    help="Compare standard and focused verification with staged self-critique on both sides.",
+)
+@click.option(
     "--compare-passes",
     is_flag=True,
     help="A/B the single-pass review (A) against shuffled voting passes plus the "
@@ -142,6 +147,7 @@ def backtest(
     output_path: str | None,
     no_save: bool,
     compare_passes: bool,
+    compare_focused: bool,
     peer_misses: bool,
     verbose: bool,
 ) -> None:
@@ -168,7 +174,15 @@ def backtest(
 
     config_a = _load(config_path)
     variants = [Variant("A", config_path or "default", config_a)]
-    if compare_passes:
+    if compare_focused:
+        if compare_passes or config_b_path:
+            raise click.UsageError(
+                "--compare-focused cannot be combined with --compare-passes or --config-b"
+            )
+        from mira.quality.backtest import focused_variants
+
+        variants = focused_variants(config_a, config_path or "default")
+    elif compare_passes:
         if config_b_path:
             raise click.UsageError(
                 "--compare-passes builds configuration B itself; drop --config-b"

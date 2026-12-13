@@ -163,3 +163,19 @@ shas), and uses read-only history methods on all three providers:
 than "merged": no provider attribute may contain "merge", so that a method
 which *performs* one can never look like a read.) GitHub, GitLab and Forgejo
 implement all of them.
+
+## Comparing focused review
+
+```sh
+mira backtest --repo owner/repo --prs 12,14 --compare-focused --max-cost 2
+```
+
+This prints a plan. Add `--confirm` to run both arms without publishing.
+Both use staged self-critique and preserve the configured model, passes and
+time budget. A disables focused review and B enables it. This comparison
+cannot be combined with `--config-b` or `--compare-passes`.
+
+The estimate includes an allowance for individual blocker checks. It is
+not a billing cap. Compare actual spend and latency as well as line matches,
+missed checks and skipped files. Only compare successful pairs on the same
+head. A match near a human comment can describe a different issue.

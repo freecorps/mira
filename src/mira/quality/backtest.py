@@ -50,6 +50,18 @@ class Variant:
     config: Any  # MiraConfig
 
 
+def focused_variants(config: Any, label: str = "default") -> list[Variant]:
+    """Hold the model, pass count, tools and budget constant for both arms."""
+    variants = []
+    for name, mode in (("A", "standard"), ("B", "focused")):
+        cfg = config.model_copy(deep=True)
+        cfg.review.pipeline = "staged"
+        cfg.review.self_critique = True
+        cfg.review.focused_review = name == "B"
+        variants.append(Variant(name, f"{label} · staged + critique · {mode}", cfg))
+    return variants
+
+
 @dataclass
 class PlannedPR:
     merged: MergedPullRequest
@@ -121,8 +133,9 @@ def estimate_review_cost(diff_chars: int, config: Any) -> float:
     """USD estimate for reviewing a diff of ``diff_chars`` under ``config``.
 
     Deliberately pessimistic: it prices every token at the review model's
-    rate and ignores the file filters that would shrink the diff. A cap set
-    against this number holds against the real spend.
+    rate and ignores the file filters that would shrink the diff. This is
+    a scheduling estimate. Provider pricing, retries and the number of
+    blocker checks can change actual spend.
     """
     from mira.llm import registry
 
@@ -137,6 +150,14 @@ def estimate_review_cost(diff_chars: int, config: Any) -> float:
     passes += 1 if getattr(review, "system_pass", False) else 0
     input_tokens = diff_tokens * passes + _PROMPT_OVERHEAD_TOKENS
     output_tokens = _OUTPUT_TOKENS_PER_REVIEW
+    if (
+        getattr(review, "focused_review", False)
+        and review.pipeline == "staged"
+        and review.self_critique
+    ):
+        # Allow one additional read plus response for isolated checks.
+        input_tokens += diff_tokens + _PROMPT_OVERHEAD_TOKENS
+        output_tokens += _OUTPUT_TOKENS_PER_REVIEW
     model = getattr(config.llm, "review_model", "") or config.llm.model
     input_rate, output_rate = registry.pricing(model)
     return (input_tokens * input_rate + output_tokens * output_rate) / 1_000_000
@@ -459,9 +480,10 @@ def review_diagnostics(
     )
     for item in review.audit:
         stage = item.get("stage")
-        if stage == "staged_part" and item.get("chunk") != "system":
-            counts["parts"] += 1
-            counts["degraded"] += int(bool(item.get("degraded")))
+        if stage == "staged_part":
+            system = item.get("chunk") == "system"
+            counts["system_passes" if system else "parts"] += 1
+            counts["degraded_system" if system else "degraded"] += int(bool(item.get("degraded")))
         elif stage == "stage_left_out" and item.get("what") == "Self-critique batch":
             counts["critique_timeouts_or_errors"] += 1
         elif stage == "parser_drop":
