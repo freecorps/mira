@@ -22,7 +22,13 @@ import {
   TableRow,
 } from "@/components/ui/table"
 import { api } from "@/lib/api"
-import type { BacktestRun, EscapedBug, QualityScore } from "@/lib/api/quality"
+import { attentionReason, coverageRows } from "@/lib/review-coverage"
+import type {
+  BacktestRun,
+  EscapedBug,
+  QualityScore,
+  ReviewDiagnostics,
+} from "@/lib/api/quality"
 import { useAsync, useDocumentTitle } from "@/lib/hooks"
 
 function pct(value: number | null | undefined): string {
@@ -299,7 +305,54 @@ function ScoreCells({ score }: { score: QualityScore }) {
   )
 }
 
+function Coverage({ counts: d }: { counts: ReviewDiagnostics }) {
+  const incomplete = (d.unverified ?? 0) > 0 || (d.unread ?? 0) > 0
+  return (
+    <details className="text-xs">
+      <summary className="cursor-pointer tabular-nums">
+        {d.detected_signals} / {d.total_signals} matched
+        {incomplete && (
+          <Badge className="ml-2" variant="outline">
+            Partial
+          </Badge>
+        )}
+      </summary>
+      <dl className="mt-2 grid grid-cols-[auto_auto] gap-x-4 gap-y-1 text-muted-foreground">
+        {[
+          ["Finding locations", d.locations],
+          ["Grouped occurrences", d.grouped],
+          ["Overflow", d.overflow],
+          ["Degraded parts", d.parts ? `${d.degraded ?? 0} / ${d.parts}` : "—"],
+          [
+            "Degraded system passes",
+            d.system_passes
+              ? `${d.degraded_system ?? 0} / ${d.system_passes}`
+              : "—",
+          ],
+          ["Missed critique batches", d.critique_timeouts_or_errors],
+          ["Ungraded drafts", d.unverified],
+          ["Skipped files", d.unread],
+          ["Missing patches", d.missing_patch],
+          ["Files in failed parts", d.failed_part_files],
+          ["Parser drops", d.parser_drops],
+          ["Contradicted", d.contradicted],
+          ["Filtered for noise", d.noise_filter],
+          ["Dropped by critic", d.self_critique],
+        ].map(([name, value]) => (
+          <Fragment key={name}>
+            <dt>{name}</dt>
+            <dd className="text-right font-medium text-foreground tabular-nums">
+              {value ?? 0}
+            </dd>
+          </Fragment>
+        ))}
+      </dl>
+    </details>
+  )
+}
+
 function RunDetail({ run }: { run: BacktestRun }) {
+  const [attentionOnly, setAttentionOnly] = useState(false)
   const { data, loading, error } = useAsync(
     () => api.getBacktest(run.owner, run.repo, run.id, run.platform),
     [run.platform, run.owner, run.repo, run.id]
@@ -307,8 +360,56 @@ function RunDetail({ run }: { run: BacktestRun }) {
   if (loading) return <Skeleton className="h-16 w-full" />
   if (error) return <p className="text-sm text-destructive">{error}</p>
   const results = data?.results ?? []
+  const pair = data?.paired
+  const { count, visible } = coverageRows(results, attentionOnly)
   return (
-    <div className="space-y-2">
+    <div className="space-y-3">
+      {pair && (
+        <section aria-label="Paired comparison" className="space-y-2">
+          <p className="text-sm font-medium">
+            Same-commit comparison · {pair.prs} paired PRs · {pair.excluded}{" "}
+            excluded
+          </p>
+          {pair.prs > 0 && (
+            <div className="grid gap-3 md:grid-cols-3">
+              <Stat
+                label="A · matched signals"
+                value={`${pair.matched_a} / ${pair.signals}`}
+                hint={usd(pair.cost_a) + " spent"}
+              />
+              <Stat
+                label="B · matched signals"
+                value={`${pair.matched_b} / ${pair.signals}`}
+                hint={usd(pair.cost_b) + " spent"}
+              />
+              <Stat
+                label="PRs where B matched more"
+                value={String(pair.more)}
+                hint={`Fewer matches on ${pair.fewer} PRs`}
+              />
+            </div>
+          )}
+          <p className="text-xs whitespace-normal text-muted-foreground">
+            Both runs must have the same commit and signals. Failed, skipped and
+            incomplete pairs are excluded. Partial reads still count.
+          </p>
+        </section>
+      )}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <p className="max-w-prose text-xs whitespace-normal text-muted-foreground">
+          Matches use line proximity. All locations include grouped occurrences
+          and overflow. Skipped files can include missing patches and failed
+          reads. Compare variants on matching commits.
+        </p>
+        <Button
+          size="sm"
+          variant={attentionOnly ? "secondary" : "outline"}
+          aria-pressed={attentionOnly}
+          onClick={() => setAttentionOnly(!attentionOnly)}
+        >
+          Misses or coverage gaps ({count} PRs)
+        </Button>
+      </div>
       <Table>
         <TableHeader>
           <TableRow>
@@ -316,20 +417,38 @@ function RunDetail({ run }: { run: BacktestRun }) {
             <TableHead>Variant</TableHead>
             <TableHead className="text-right">Findings</TableHead>
             <TableHead className="text-right">TP / FP</TableHead>
-            <TableHead className="text-right">Caught / signals</TableHead>
+            <TableHead className="text-right">Inline / signals</TableHead>
+            <TableHead>All locations</TableHead>
             <TableHead className="text-right">Cost</TableHead>
             <TableHead className="text-right">Latency</TableHead>
             <TableHead>Status</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
-          {results.map((r) => (
+          {visible.length === 0 && (
+            <TableRow>
+              <TableCell colSpan={9}>
+                {attentionOnly
+                  ? "No matching PRs."
+                  : "No results recorded yet."}
+              </TableCell>
+            </TableRow>
+          )}
+          {visible.map((r) => (
             <TableRow key={`${r.variant}-${r.pr_number}`}>
               <TableCell className="max-w-[260px] text-sm">
                 <BugLink url={r.pr_url} label={`#${r.pr_number}`} />{" "}
                 <span className="text-xs text-muted-foreground">
                   {r.pr_title}
                 </span>
+                {r.head_sha && (
+                  <code
+                    className="block text-xs text-muted-foreground"
+                    title={r.head_sha}
+                  >
+                    {r.head_sha.slice(0, 10)}
+                  </code>
+                )}
               </TableCell>
               <TableCell>{r.variant}</TableCell>
               <TableCell className="text-right tabular-nums">
@@ -341,6 +460,13 @@ function RunDetail({ run }: { run: BacktestRun }) {
               <TableCell className="text-right tabular-nums">
                 {r.score.positives_caught} / {r.score.positives}
               </TableCell>
+              <TableCell className="align-top">
+                {r.diagnostics?.total_signals == null ? (
+                  "—"
+                ) : (
+                  <Coverage counts={r.diagnostics} />
+                )}
+              </TableCell>
               <TableCell className="text-right tabular-nums">
                 {usd(r.cost_usd)}
               </TableCell>
@@ -348,7 +474,7 @@ function RunDetail({ run }: { run: BacktestRun }) {
                 {(r.latency_ms / 1000).toFixed(1)}s
               </TableCell>
               <TableCell className="text-xs text-muted-foreground">
-                {r.error || r.skipped_reason || "ok"}
+                {attentionReason(r) || "ok"}
               </TableCell>
             </TableRow>
           ))}
@@ -377,9 +503,11 @@ function BacktestsCard() {
         </CardTitle>
         <CardDescription>
           Dry-run replays of merged pull requests, started with{" "}
-          <code>mira backtest --repo owner/name --confirm</code>. Strict
-          precision counts findings with no evidence as misses; labelled
-          precision ignores them.
+          <code>
+            mira backtest --repo owner/name --compare-focused --confirm
+          </code>
+          . Strict precision counts findings with no evidence as misses;
+          labelled precision ignores them.
         </CardDescription>
       </CardHeader>
       <CardContent className="px-0 pb-0">
@@ -441,13 +569,32 @@ function BacktestsCard() {
                           )}
                         </TableCell>
                         <TableCell className="text-sm">
-                          {s.variant}{" "}
+                          <button
+                            type="button"
+                            aria-expanded={isOpen}
+                            onClick={(event) => {
+                              event.stopPropagation()
+                              setOpen(isOpen ? null : runKey)
+                            }}
+                            className="cursor-pointer underline-offset-4 hover:underline"
+                          >
+                            {s.variant}
+                            <span className="sr-only">
+                              {" "}
+                              Toggle backtest for {run.owner}/{run.repo}
+                            </span>
+                          </button>{" "}
                           <span className="font-mono text-xs text-muted-foreground">
                             {s.config_label}
                           </span>
                         </TableCell>
                         <TableCell className="text-right tabular-nums">
                           {s.prs}
+                          {s.errors > 0 && (
+                            <div className="text-xs text-destructive">
+                              {s.errors} failed
+                            </div>
+                          )}
                         </TableCell>
                         <ScoreCells score={s.score} />
                         <TableCell className="text-right tabular-nums">

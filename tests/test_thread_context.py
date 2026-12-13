@@ -172,7 +172,7 @@ async def test_thread_context_says_when_nothing_was_pushed() -> None:
     )
 
     provider.get_compare_diff.assert_not_awaited()
-    assert "Nothing has been pushed to the pull request since the comment" in text
+    assert "same head head1" in text
 
 
 # ── The lookups at the head ──────────────────────────────────────────────────
@@ -574,6 +574,55 @@ async def test_verifying_fixes_on_push_sees_the_other_files() -> None:
     assert "+readRows(rows, map)" in prompt
 
 
+async def test_unavailable_file_leaves_only_its_threads_unchecked():
+    from mira.exceptions import ProviderError
+
+    pr = _pr()
+    threads = [
+        UnresolvedThread(thread_id=tid, path=path, line=1, body="bug")
+        for tid, path in [("A", "a.py"), ("B", "a.py"), ("C", "b.py")]
+    ]
+    provider = MagicMock()
+    provider.get_unresolved_bot_threads = AsyncMock(return_value=threads)
+    provider.get_file_content = AsyncMock(
+        side_effect=[ProviderError("content unavailable"), "ok()"]
+    )
+    provider.get_pr_diff = AsyncMock(return_value="")
+    provider.resolve_threads = AsyncMock(return_value=1)
+    llm = MagicMock()
+    llm.generate_object = AsyncMock(
+        return_value=MagicMock(
+            results=[MagicMock(id="A", fixed=True), MagicMock(id="C", fixed=True)]
+        )
+    )
+    checked, resolved, remaining, decisions = await resolve_verified_threads(
+        provider, llm, pr, "mira", False
+    )
+    assert (checked, resolved) == (1, 1)
+    assert remaining == threads[:2] and [d.thread_id for d in decisions] == ["C"]
+    assert provider.get_file_content.await_count == 2
+    provider.get_file_content.assert_awaited_with(pr, "b.py", "head2")
+    provider.resolve_threads.assert_awaited_once_with(pr, ["C"])
+
+
+@pytest.mark.parametrize("response", [TimeoutError(), "", None])
+async def test_all_unavailable_files_skip_verification_and_resolution(response, caplog):
+    threads = [UnresolvedThread(thread_id="T", path="a.py", line=1, body="bug")]
+    provider = MagicMock()
+    provider.get_unresolved_bot_threads = AsyncMock(return_value=threads)
+    provider.get_file_content = AsyncMock(side_effect=[response])
+    llm = MagicMock()
+    assert await resolve_verified_threads(provider, llm, _pr(), "mira", False) == (
+        0,
+        0,
+        threads,
+        [],
+    )
+    assert "Unable to verify threads on a.py" in caplog.text
+    llm.generate_object.assert_not_called()
+    provider.resolve_threads.assert_not_called()
+
+
 async def test_verifying_fixes_survives_an_unreadable_diff() -> None:
     provider = MagicMock()
     provider.get_unresolved_bot_threads = AsyncMock(
@@ -590,3 +639,131 @@ async def test_verifying_fixes_survives_an_unreadable_diff() -> None:
 
     assert (checked, resolved) == (1, 0)
     assert "Changes elsewhere" not in llm.generate_object.await_args.args[0][1]["content"]
+
+
+async def test_thread_reads_a_named_file_at_head_outside_the_hunk():
+    provider = MagicMock()
+    provider.get_pr_diff = AsyncMock(return_value=_file_diff("src/lib.py", "pass", "run()"))
+    provider.get_file_content = AsyncMock(side_effect=["app()", "\n" * 119 + "fixed_at_120()"])
+    provider.get_compare_diff = AsyncMock(return_value="")
+    pr = _pr()
+    text = await thread_code_context(
+        provider, pr, "src/app.py", 1, reply="corrigido no lib.py:120", finding_head_sha="head1"
+    )
+    provider.get_file_content.assert_awaited_with(pr, "src/lib.py", "head2")
+    assert "fixed_at_120" in text and "Changes are unknown" in text
+    assert "No file has changed" not in text
+
+
+async def test_oversized_mention_keeps_its_notice_and_the_other_file_window():
+    provider = MagicMock()
+    provider.get_pr_diff = AsyncMock(
+        return_value=_file_diff("src/large.py", "a", "b") + _file_diff("src/lib.py", "a", "b")
+    )
+
+    async def content(pr, path, ref):
+        if path == "src/large.py":
+            return "x" * 1_000_001
+        return {"src/app.py": "main()", "src/lib.py": "still_visible()"}[path]
+
+    provider.get_file_content = AsyncMock(side_effect=content)
+    text = await thread_code_context(
+        provider, _pr(), "src/app.py", 1, reply="see src/large.py:1 and src/lib.py:1"
+    )
+    assert "Referenced file src/large.py exceeds the reply window limit" in text
+    assert "still_visible()" in text
+
+
+async def test_thread_never_guesses_between_duplicate_basenames_or_fetches_arbitrary_files():
+    provider = MagicMock()
+    provider.get_pr_diff = AsyncMock(
+        return_value=_file_diff("a/lib.py", "a", "b") + _file_diff("b/lib.py", "a", "b")
+    )
+    provider.get_file_content = AsyncMock(return_value="app()")
+    pr = _pr()
+    await thread_code_context(
+        provider, pr, "app.py", 1, reply="lib.py, ../../outside.py or src/secret.py"
+    )
+    provider.get_file_content.assert_awaited_once_with(pr, "app.py", "head2")
+
+
+async def test_code_field_names_do_not_request_pr_metadata():
+    pr = _pr()
+    pr.description = "context unrelated to this code"
+    provider = MagicMock()
+    provider.get_file_content = AsyncMock(return_value="return title()")
+    provider.get_pr_diff = AsyncMock(return_value="")
+    text = await thread_code_context(
+        provider, pr, "app.py", 1, reply="title() reads description from the database"
+    )
+    assert pr.description not in text
+
+
+async def test_metadata_is_bounded_and_available_without_push():
+    pr = _pr()
+    pr.description = "New API contract " + "x" * 3000 + "trailing"
+    provider = MagicMock()
+    provider.get_pr_diff = AsyncMock(return_value="")
+    provider.get_file_content = AsyncMock(return_value="")
+    text = await thread_code_context(
+        provider, pr, "app.py", 1, reply="atualizei a descrição", finding_head_sha="head2"
+    )
+    assert "New API contract" in text and "trailing" not in text
+    assert "same head head2" in text
+
+
+async def test_string_false_is_not_a_verified_fix():
+    from mira.platforms.handlers import _recheck_finding
+
+    llm = MagicMock()
+    llm.complete_with_tools = AsyncMock(return_value='{"resolved":"false","reply":"OK"}')
+    assert await _recheck_finding(
+        llm,
+        original_suggestion="bug",
+        user_reply="fixed",
+        comment_path="a",
+        comment_line=1,
+        code_context="ctx",
+    ) == (None, "")
+
+
+async def test_each_quoted_file_gets_its_own_line_window():
+    provider = MagicMock()
+    provider.get_pr_diff = AsyncMock(
+        return_value=_file_diff("src/a.py", "pass", "a()") + _file_diff("src/b.py", "pass", "b()")
+    )
+
+    async def content(pr, path, head):
+        return "\n".join(f"{path} row {i}" for i in range(1, 301))
+
+    provider.get_file_content = content
+    text = await thread_code_context(
+        provider, _pr(), "src/app.py", 1, reply="see src/a.py:80 and src/b.py#L220"
+    )
+    assert "src/a.py row 80" in text and "src/b.py row 220" in text
+    assert "src/a.py row 220" not in text and "src/b.py row 80" not in text
+    assert "src/app.py row 220" not in text
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        ("src/a.py:80 (also line 300 there)", [80, 300]),
+        ("linha 8 e linha 10", [8, 10]),
+        ("src/a.py#L80 and src/b.py:220", [80]),
+        ("see Makefile:220", []),
+        ("Makefile:9 and src/a.py line 12", []),
+        ("fails at 14:05 in CI. Also src/a.py line 12.", [12]),
+        ("14:05:30, ratio 3:2, linha 9", [9]),
+        ("at 14:05", []),
+        ("at src/a.py:77:3", [77]),
+        ("14:05 src/a.py and src/b.py, line 25", []),
+        ("src/b.py:220", []),
+        ("src/a.py and src/b.py, line 25", []),
+        ("src/a.py:12, line 12, line 14", [12, 14]),
+    ],
+)
+def test_line_fallback_does_not_reassign_another_files_anchors(reply, expected):
+    from mira.platforms.thread_context import _file_lines
+
+    assert _file_lines(reply, "src/a.py") == expected

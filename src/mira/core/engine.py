@@ -23,6 +23,7 @@ from mira.core.dependencies import discover_dependencies
 from mira.core.diff_parser import parse_diff
 from mira.core.enclosing import build_enclosing_context
 from mira.core.ensemble import merge_ensemble_runs
+from mira.core.file_evidence import changed_at_head, contradicted_path, manifest
 from mira.core.file_filter import filter_files
 from mira.core.grouping import cap_comments, prune_group
 from mira.core.multipass import (
@@ -36,8 +37,16 @@ from mira.core.multipass import (
     vote_audit,
     with_reading_order,
 )
-from mira.core.noise_filter import confidence_floor, drop_already_posted, filter_noise
+from mira.core.noise_filter import (
+    confidence_floor,
+    consolidate_verified,
+    drop_already_posted,
+    filter_noise,
+)
 from mira.core.passes import (
+    CLEAN_SUMMARIES,
+    NO_FILES_SUMMARY,
+    NO_ISSUES_SUMMARY,
     agentic_review_loop,
     dependency_review_pass,
     regenerate_summary,
@@ -53,6 +62,7 @@ from mira.core.review_instructions import (
     load_repo_instructions,
     provider_reader,
 )
+from mira.core.review_questions import review_questions
 from mira.core.staged_review import (
     CRITIQUE_FRACTION,
     FOLLOWUP_RESERVE_TOKENS,
@@ -109,6 +119,7 @@ from mira.models import (
     FileDiff,
     KeyIssue,
     OverlapFinding,
+    PartialDiff,
     PRFingerprint,
     PRInfo,
     ReviewChunk,
@@ -242,6 +253,14 @@ def _finding_records(
             for other in comment.occurrences
         )
     return records
+
+
+def _partial_summary(note: str, summary: str) -> str:
+    """Keep useful findings and prior coverage warnings, never a clean placeholder."""
+    text = summary.strip()
+    if not text or text in CLEAN_SUMMARIES:
+        return note
+    return note + "\n\n" + text
 
 
 def _audit_drop(c: ReviewComment, stage: str, reason: str = "") -> dict:
@@ -1334,6 +1353,9 @@ class ReviewEngine:
             thread_task.cancel()
             raise
 
+        # An incremental comparison must not hide holes in the full PR.
+        if isinstance(full_diff_text, PartialDiff) and diff_text is not full_diff_text:
+            diff_text = PartialDiff(diff_text, full_diff_text.omitted)
         self.last_full_diff = full_diff_text
         self.last_walkthrough_covers_pr = diff_text == full_diff_text and not is_review_rest
         self.last_review_had_changes = bool(diff_text.strip())
@@ -2163,7 +2185,7 @@ class ReviewEngine:
         ``existing_comments`` and ``resolved_threads``.
         """
         try:
-            return await self._review_diff_body(
+            result = await self._review_diff_body(
                 diff_text,
                 pr_title=pr_title,
                 pr_description=pr_description,
@@ -2174,6 +2196,21 @@ class ReviewEngine:
                 team_conventions=team_conventions,
                 threads_source=threads_source,
             )
+            if isinstance(diff_text, PartialDiff):
+                # Apply normal exclusions even when every patch was omitted.
+                missing = filter_files(list(diff_text.omitted), self.config.filter, cap_files=False)
+                paths = {f.path for f in missing}.difference(result.reviewed_paths)
+                if paths:
+                    result.skipped_paths = sorted(paths.union(result.skipped_paths))
+                    result.total_paths = list(dict.fromkeys([*result.total_paths, *sorted(paths)]))
+                    result.audit.extend(
+                        {"stage": "missing_patch", "path": p} for p in sorted(paths)
+                    )
+                    note = f"Partial review. The provider omitted patches for {len(paths)} file(s)."
+                    if not result.reviewed_paths:
+                        result.skipped_reason = note
+                    result.summary = _partial_summary(note, result.summary)
+            return result
         finally:
             pending_updates, self._dependency_updates_task = self._dependency_updates_task, None
             if pending_updates is not None and not pending_updates.done():
@@ -2210,6 +2247,9 @@ class ReviewEngine:
         # The staged pipeline's clock (docs/review-pipeline.md): every stage
         # after preparation takes its deadline from what is left of it.
         staged = self.config.review.pipeline == "staged"
+        focused = staged and self.config.review.self_critique and self.config.review.focused_review
+        # Leave room for a degraded read and a short critic before the summary.
+        parts_fraction = PARTS_FRACTION - 0.15 if focused else PARTS_FRACTION
         review_budget = ReviewBudget(
             started=stage_started,
             total=float(self.config.review.time_budget_seconds) if staged else 0.0,
@@ -2235,7 +2275,7 @@ class ReviewEngine:
         # walkthrough can surface skipped files to the user.
         patch = parse_diff(diff_text)
         if not patch.files:
-            return ReviewResult(summary="No files to review.")
+            return ReviewResult(summary=NO_FILES_SUMMARY)
 
         filtered = filter_files(
             patch.files, self.config.filter, cap_files=not self.config.review.auto_complete
@@ -2784,12 +2824,28 @@ class ReviewEngine:
             assert first is not None
             return voted.kept, first[1], first[2]
 
+        # Include paths outside this part, even those excluded by review filters.
+        changed_paths_at_head = changed_at_head(patch.files)
+        if isinstance(diff_text, PartialDiff):
+            changed_paths_at_head.update(changed_at_head(diff_text.omitted))
+        present_paths = changed_paths_at_head.union(self._agentic_repo_tree)
+        path_manifest = manifest(changed_paths_at_head) if len(chunks) > 1 else ""
+
+        def _consistent(comments: list[ReviewComment]) -> list[ReviewComment]:
+            def keep(comment: ReviewComment) -> bool:
+                if contradicted_path(comment, present_paths):
+                    audit.append(_audit_drop(comment, "contradicted", "path exists at head"))
+                    return False
+                return True
+
+            return [kept for c in comments if (kept := prune_group(c, keep)) is not None]
+
         def _make_executor() -> Any:
             from mira.llm.agentic_tools import AgenticToolExecutor
 
             return AgenticToolExecutor(
                 source_fetcher=self._agentic_source_fetcher,  # type: ignore[arg-type]
-                repo_tree=list(self._agentic_repo_tree),
+                repo_tree=sorted(present_paths) if self._agentic_repo_tree else [],
                 graph_tools=review_graph is not None,
                 code_graph=review_graph,
                 index_search=self._index_search(),
@@ -2833,13 +2889,25 @@ class ReviewEngine:
 
             part_instructions = repo_instructions.render(f.path for f in chunk.files)
 
+            include_manifest = True
+            questions = review_questions(chunk.files) if focused else ""
+
             def _messages(
                 history: dict,
                 part: str = "",
                 enclosing: str = "",
                 files: list | None = None,
             ) -> list[dict[str, str]]:
-                shared = "\n\n".join(p for p in (code_context_block, part) if p)
+                shared = "\n\n".join(
+                    p
+                    for p in (
+                        code_context_block,
+                        path_manifest if include_manifest else "",
+                        questions,
+                        part,
+                    )
+                    if p
+                )
                 return build_review_prompt(
                     files=chunk.files if files is None else files,
                     config=self.config,
@@ -2869,6 +2937,9 @@ class ReviewEngine:
                 part = "\n\n".join(p for p in (tool_output, part) if p)
             messages = _messages(chunk_history, part)
             prompt_limit = self.config.llm.max_context_tokens - self._output_reserve()
+            if questions and _size(messages) > prompt_limit:
+                questions = ""
+                messages = _messages(chunk_history, part)
             if _size(messages) > prompt_limit:
                 # Optional commit history must not displace owned diff hunks.
                 chunk_history = {}
@@ -2876,6 +2947,10 @@ class ReviewEngine:
             if _size(messages) > prompt_limit:
                 # Nor may the part's code context.
                 part = ""
+                messages = _messages(chunk_history)
+            if _size(messages) > prompt_limit and path_manifest:
+                # The deterministic existence check still sees all paths.
+                include_manifest = False
                 messages = _messages(chunk_history)
             if _size(messages) > prompt_limit and part_instructions:
                 # Nor, last of all, the repository's instructions.
@@ -2946,6 +3021,7 @@ class ReviewEngine:
                         parsed,
                         {f.path for f in chunk.files},
                         diff_files=chunk.files,
+                        audit=audit,
                     ),
                     [
                         KeyIssue(issue=ki.issue, path=ki.path, line=ki.line)
@@ -3130,9 +3206,17 @@ class ReviewEngine:
         critic_llm = (
             self.llm if self.config.review.critique_model == "review" else self.indexing_llm
         )
+        if focused and self.config.review.critique_model == "review":
+            critic_llm = self._degraded_llm()
+        critic_slots = _asyncio.Semaphore(self.config.review.max_concurrent_chunks)
         # Findings a part already had verified (by id), so the pass after the
         # parts does not grade them twice.
         verified_ids: set[int] = set()
+        incomplete: set[str] = set()
+
+        def _withhold(draft: ReviewComment, reason: str) -> None:
+            incomplete.add(draft.path)
+            audit.append(_audit_drop(draft, "unverified", reason))
 
         async def _grade(batch: list[ReviewComment]) -> list[ReviewComment]:
             return await self_critique(
@@ -3148,13 +3232,18 @@ class ReviewEngine:
                 source_fetcher=source,
                 plausible_min_confidence=self.config.review.critique_plausible_min_confidence,
                 critic_llm=critic_llm,
+                focused=focused,
             )
+
+        async def _focused_grade(batch: list[ReviewComment]) -> list[ReviewComment]:
+            async with critic_slots:
+                return await _grade(batch)
 
         async def _verify(comments: list[ReviewComment]) -> list[ReviewComment]:
             """Grade ``comments`` in batches side by side, within the budget.
 
-            A batch that does not finish by the verification deadline keeps
-            its drafts, as a failed critique always has.
+            Each failed batch falls back to its drafts independently. Focused
+            review withholds ungraded drafts before publication.
             """
             if not comments:
                 return comments
@@ -3166,22 +3255,51 @@ class ReviewEngine:
                 if left is not None
                 else None
             )
+            if focused:
+                # Verify blockers independently. Deterministic scanner results
+                # do not need a model to confirm their own database lookups.
+                model_drafts = [c for c in comments if c.source_pass != "osv"]
+                blockers = [c for c in model_drafts if c.severity == Severity.BLOCKER]
+                for c in blockers:
+                    c.require_proven = True
+                if left is not None and left <= 0:
+                    # Record every severity before removing drafts. Without
+                    # this audit trail an expired review could auto-approve.
+                    for draft in model_drafts:
+                        _withhold(draft, "Critique budget exhausted before grading")
+                    return [c for c in comments if c.source_pass == "osv"]
+                others = [c for c in model_drafts if c.severity != Severity.BLOCKER]
+                size = min(size, 4)
+                batches = [[c] for c in blockers] + [
+                    others[i : i + size] for i in range(0, len(others), size)
+                ]
+                seconds = left
             graded = await _asyncio.gather(
                 *(
-                    within(_grade(batch), seconds, batch, "Self-critique batch", audit)
+                    within(
+                        _focused_grade(batch) if focused else _grade(batch),
+                        seconds,
+                        batch,
+                        "Self-critique batch",
+                        audit,
+                    )
                     for batch in batches
                 )
             )
+            if focused:
+                kept_ids = {id(c) for batch in graded for c in batch}
+                return [c for c in comments if c.source_pass == "osv" or id(c) in kept_ids]
             return [c for batch in graded for c in batch]
 
         async def _verify_part(idx: int, comments: list[ReviewComment]) -> list[ReviewComment]:
             """A staged part's findings, filtered and verified the moment the part lands."""
-            drafted = [classify_severity(c) for c in comments]
+            drafted = [classify_severity(c) for c in _consistent(comments)]
             kept = filter_noise(
                 drafted,
                 self.config.filter,
                 review_round=review_round,
                 group_findings=self.config.review.group_findings,
+                deduplicate=not focused,
                 apply_cap=False,
             )
             _audit_stage(audit, "noise_filter", drafted, kept)
@@ -3226,7 +3344,7 @@ class ReviewEngine:
                         deadline_at = now + budget_seconds if budget_seconds else None
                         limit: float | None = budget_seconds or None
                         if staged:
-                            parts_due = review_budget.deadline(PARTS_FRACTION)
+                            parts_due = review_budget.deadline(parts_fraction)
                             if parts_due is not None:
                                 deadline_at = min(deadline_at or parts_due, parts_due)
                             # The degraded read may run past the deadline by its
@@ -3364,7 +3482,7 @@ class ReviewEngine:
 
             def _parse(raw: str) -> list[ReviewComment]:
                 return convert_to_review_comments(
-                    parse_llm_response(raw), reviewed, diff_files=filtered
+                    parse_llm_response(raw), reviewed, diff_files=filtered, audit=audit
                 )
 
             make_executor = None
@@ -3382,13 +3500,13 @@ class ReviewEngine:
             if staged:
                 # Two calls at most, like a part, done when the parts are; and
                 # dropped rather than read without thinking if they fail.
-                left = review_budget.left(PARTS_FRACTION)
+                left = review_budget.left(parts_fraction)
                 if left is not None:
                     seconds = max(1, int(left))
                     deadline_seconds = (
                         min(deadline_seconds, seconds) if deadline_seconds else seconds
                     )
-                due = review_budget.deadline(PARTS_FRACTION)
+                due = review_budget.deadline(parts_fraction)
                 system_outcome = PartOutcome()
 
                 async def _two_hops(model: Any, messages: list, executor: Any, **_kw: Any) -> str:
@@ -3434,7 +3552,7 @@ class ReviewEngine:
         )
         # Beside the parts, and done when they are: a pass that adds findings
         # must not be what holds the review past its budget.
-        side_seconds = review_budget.left(PARTS_FRACTION)
+        side_seconds = review_budget.left(parts_fraction)
         if side_seconds is not None:
             side_seconds = max(side_seconds, float(self.config.review.degraded_call_seconds))
 
@@ -3547,6 +3665,7 @@ class ReviewEngine:
                 len(chunks),
                 len(unread_paths),
             )
+            audit.append({"stage": "failed_part_files", "count": len(unread_paths)})
             # Files nobody read are skipped files, whatever stopped the read.
             # Left in `reviewed_paths` they would report a fully-covered review,
             # and coverage is what the verdict consults before it approves.
@@ -3572,7 +3691,7 @@ class ReviewEngine:
             audit.append({"stage": "drafted", "chunk": "system", "count": len(system_comments)})
             all_comments.extend(system_comments)
 
-        all_comments = [classify_severity(c) for c in all_comments]
+        all_comments = [classify_severity(c) for c in _consistent(all_comments)]
 
         # The cap waits until after self-critique (see `_cap`): a finding past
         # it is kept and listed, so it is graded like the ones posted.
@@ -3581,6 +3700,7 @@ class ReviewEngine:
             self.config.filter,
             review_round=review_round,
             group_findings=self.config.review.group_findings,
+            deduplicate=not focused,
             apply_cap=False,
         )
         _audit_stage(audit, "noise_filter", all_comments, final_comments)
@@ -3616,6 +3736,23 @@ class ReviewEngine:
                         ]
             except Exception as exc:
                 logger.warning("Self-critique pass failed, keeping original comments: %s", exc)
+        if focused:
+            verified = []
+            for c in final_comments:
+                if c.source_pass == "osv" or c.critique_grade in ("proven", "plausible"):
+                    verified.append(c)
+                else:
+                    _withhold(c, "No unambiguous evidence grade in time")
+            # Side passes can cite paths outside the selected files. Record
+            # all withheld drafts, but only change coverage within this scope.
+            affected = incomplete.intersection(selected_paths)
+            if affected:
+                unread_paths.update(affected)
+                selected_paths = [p for p in selected_paths if p not in affected]
+                skipped_paths_only = sorted({*skipped_paths_only, *affected})
+            final_comments = consolidate_verified(verified, group=self.config.review.group_findings)
+            retained = [member for c in final_comments for member in (c, *c.occurrences)]
+            _audit_stage(audit, "noise_filter", verified, retained)
         # A blocker too few passes voted for stands only on a `proven` grade;
         # one the critic did not prove (or never graded) goes here.
         final_comments, unproven = drop_unproven(final_comments)
@@ -3669,6 +3806,9 @@ class ReviewEngine:
 
         if self.config.review.include_summary:
             original_summary = " ".join(summaries) if summaries else ""
+            if focused or any(item.get("stage") == "contradicted" for item in audit):
+                count = len(final_comments) + len(overflow_comments)
+                original_summary = f"Review reported {count} finding(s)." if count else ""
             # Regenerate from the FINAL filed outputs so summary prose can't
             # claim issues that were dropped by the filter/critique passes.
             try:
@@ -3686,10 +3826,13 @@ class ReviewEngine:
                     )
             except Exception as exc:
                 logger.warning("Summary regeneration failed, using original: %s", exc)
-                summary = original_summary or "No issues found."
+                summary = original_summary or NO_ISSUES_SUMMARY
         else:
             summary = ""
 
+        if incomplete:
+            note = f"Verification incomplete for {len(incomplete)} file(s). Unverified drafts were withheld."
+            summary = _partial_summary(note, summary)
         walkthrough = await walkthrough_task
         if walkthrough is not None and dependency_updates_task is not None:
             # Usually long finished: it started with the review. A lookup still

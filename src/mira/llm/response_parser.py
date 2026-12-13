@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from typing import Literal, get_args
 
 from pydantic import BaseModel, Field, ValidationError
 
@@ -23,6 +24,11 @@ from mira.models import (
 )
 
 logger = logging.getLogger(__name__)
+
+ParserDropReason = Literal[
+    "outside_part", "invalid_line", "quote_mismatch", "outside_diff", "missing_explanation"
+]
+PARSER_DROP_REASONS = frozenset(get_args(ParserDropReason))
 
 
 class LLMComment(BaseModel):
@@ -255,6 +261,8 @@ def convert_to_review_comments(
     response: LLMReviewResponse,
     valid_paths: set[str] | None = None,
     diff_files: list[FileDiff] | None = None,
+    *,
+    audit: list[dict] | None = None,
 ) -> list[ReviewComment]:
     """Convert LLM response comments to ReviewComment models.
 
@@ -278,11 +286,17 @@ def convert_to_review_comments(
     )
     result: list[ReviewComment] = []
 
+    def rejected(reason: ParserDropReason) -> None:
+        if audit is not None:
+            audit.append({"stage": "parser_drop", "reason": reason})
+
     for c in response.comments:
         if valid_paths is not None and c.path not in valid_paths:
+            rejected("outside_part")
             continue
 
         if c.line < 1:
+            rejected("invalid_line")
             continue
 
         # Drop hallucinated citations (present existing_code that isn't in the diff),
@@ -293,6 +307,7 @@ def convert_to_review_comments(
                 strip_line_gutter(quote), views[c.path]
             )
             if not spans:
+                rejected("quote_mismatch")
                 continue
             in_diff = any(start <= c.line <= end for start, end in diff_ranges.get(c.path, []))
             line, end_line = _anchor(c.line, c.end_line, spans, quote, in_diff)
@@ -310,9 +325,11 @@ def convert_to_review_comments(
                     c.line = snapped
                     c.end_line = None
                 else:
+                    rejected("outside_diff")
                     continue
 
         if c.suggestion and not c.body.strip():
+            rejected("missing_explanation")
             continue
 
         suggestion = c.suggestion

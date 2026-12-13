@@ -24,7 +24,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from mira.models import MergedPullRequest, PRInfo
+from mira.models import MergedPullRequest, PRInfo, ReviewResult
 from mira.quality.config_models import BacktestConfig
 from mira.quality.ground_truth import collect_signals
 from mira.quality.models import BacktestRun, PRBacktest, Signal
@@ -48,6 +48,18 @@ class Variant:
     name: str
     label: str
     config: Any  # MiraConfig
+
+
+def focused_variants(config: Any, label: str = "default") -> list[Variant]:
+    """Hold the model, pass count, tools and budget constant for both arms."""
+    variants = []
+    for name, mode in (("A", "standard"), ("B", "focused")):
+        cfg = config.model_copy(deep=True)
+        cfg.review.pipeline = "staged"
+        cfg.review.self_critique = True
+        cfg.review.focused_review = name == "B"
+        variants.append(Variant(name, f"{label} · staged + critique · {mode}", cfg))
+    return variants
 
 
 @dataclass
@@ -121,8 +133,9 @@ def estimate_review_cost(diff_chars: int, config: Any) -> float:
     """USD estimate for reviewing a diff of ``diff_chars`` under ``config``.
 
     Deliberately pessimistic: it prices every token at the review model's
-    rate and ignores the file filters that would shrink the diff. A cap set
-    against this number holds against the real spend.
+    rate and ignores the file filters that would shrink the diff. This is
+    a scheduling estimate. Provider pricing, retries and the number of
+    blocker checks can change actual spend.
     """
     from mira.llm import registry
 
@@ -137,6 +150,14 @@ def estimate_review_cost(diff_chars: int, config: Any) -> float:
     passes += 1 if getattr(review, "system_pass", False) else 0
     input_tokens = diff_tokens * passes + _PROMPT_OVERHEAD_TOKENS
     output_tokens = _OUTPUT_TOKENS_PER_REVIEW
+    if (
+        getattr(review, "focused_review", False)
+        and review.pipeline == "staged"
+        and review.self_critique
+    ):
+        # Allow one additional read plus response for isolated checks.
+        input_tokens += diff_tokens + _PROMPT_OVERHEAD_TOKENS
+        output_tokens += _OUTPUT_TOKENS_PER_REVIEW
     model = getattr(config.llm, "review_model", "") or config.llm.model
     input_rate, output_rate = registry.pricing(model)
     return (input_tokens * input_rate + output_tokens * output_rate) / 1_000_000
@@ -364,6 +385,7 @@ class BacktestRunner:
             pr_title=entry.merged.title,
             pr_url=entry.merged.url,
             merged_at=entry.merged.merged_at,
+            head_sha=entry.pr_info.head_sha,
             signals=list(signals),
         )
         result.score.positives = sum(1 for s in signals if s.positive)
@@ -377,6 +399,15 @@ class BacktestRunner:
             result.error = entry.error
             return result
         if not entry.diff_text.strip():
+            from mira.models import PartialDiff
+
+            if isinstance(entry.diff_text, PartialDiff) and entry.diff_text.omitted:
+                result.skipped_reason = "No individual patches available"
+                result.diagnostics = {
+                    "missing_patch": len(entry.diff_text.omitted),
+                    "unread": len(entry.diff_text.omitted),
+                }
+                return result
             result.skipped_reason = "empty diff"
             return result
 
@@ -410,6 +441,7 @@ class BacktestRunner:
             )
             result.findings = scored
             result.score = score
+            result.diagnostics = review_diagnostics(review, signals, self.limits.line_tolerance)
         return result
 
     async def _emit(
@@ -437,6 +469,53 @@ class BacktestRunner:
             self.quality_store.save_backtest_run(run)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Could not store backtest run: %s", exc)
+
+
+def review_diagnostics(
+    review: ReviewResult, signals: list[Signal], tolerance: int
+) -> dict[str, int]:
+    """Separate presentation from detection. Only aggregate counts leave the audit."""
+    from collections import Counter
+
+    from mira.llm.response_parser import PARSER_DROP_REASONS
+
+    locations = [c for primary in review.all_findings for c in (primary, *primary.occurrences)]
+    _, score = score_findings(locations, signals, tolerance=tolerance)
+    counts = Counter(
+        detected_signals=score.positives_caught,
+        total_signals=score.positives,
+        locations=len(locations),
+        overflow=len(review.overflow_comments),
+        grouped=len(locations) - len(review.all_findings),
+        unread=len(review.skipped_paths),
+    )
+    for item in review.audit:
+        stage = item.get("stage")
+        if stage == "staged_part":
+            system = item.get("chunk") == "system"
+            counts["system_passes" if system else "parts"] += 1
+            counts["degraded_system" if system else "degraded"] += int(bool(item.get("degraded")))
+        elif stage == "stage_left_out" and item.get("what") == "Self-critique batch":
+            counts["critique_timeouts_or_errors"] += 1
+        elif stage == "failed_part_files":
+            counts["failed_part_files"] += int(item.get("count", 0))
+        elif stage == "parser_drop":
+            counts["parser_drops"] += 1
+            reason = item.get("reason")
+            if isinstance(reason, str) and reason in PARSER_DROP_REASONS:
+                counts["parser_" + reason] += 1
+        elif stage in {
+            "self_critique",
+            "already_posted",
+            "unproven",
+            "pass_vote",
+            "noise_filter",
+            "contradicted",
+            "unverified",
+            "missing_patch",
+        }:
+            counts[stage] += 1
+    return dict(counts)
 
 
 def _default_engine_factory(config: Any, clients: LLMBundle, provider: Any) -> Any:
