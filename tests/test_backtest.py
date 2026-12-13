@@ -106,12 +106,15 @@ async def test_reads_pass_through_and_unknown_methods_fail_closed() -> None:
 # ─────────────────────────────────────────────────────────── line helpers ──
 
 
-def test_result_metadata_survives_interruption_and_old_rows_still_load():
+@pytest.mark.parametrize("legacy_metadata", [False, True])
+def test_result_metadata_survives_interruption_and_old_rows_still_load(legacy_metadata):
     from mira.quality.models import BacktestRun, PRBacktest
 
     run = BacktestRun(
         id="interrupted", platform="github", owner="acme", repo="app", variants={"A": "default"}
     )
+    if legacy_metadata:
+        run.params["_diagnostics"] = {"A:1": ["old123", {"degraded": 2}]}
     result = PRBacktest("A", 1, head_sha="abc123", diagnostics={"degraded": 1})
     with open_quality_store("acme", "app") as store:
         store.save_backtest_run(run)
@@ -123,8 +126,11 @@ def test_result_metadata_survives_interruption_and_old_rows_still_load():
         store._exec(
             "UPDATE quality_backtest_results SET findings_json = ? WHERE run_id = ?", ("[]", run.id)
         )
-        [legacy] = store.get_backtest_run(run.id)["results"]
-        assert legacy["head_sha"] == "" and legacy["diagnostics"] == {}
+        detail = store.get_backtest_run(run.id)
+        [legacy] = detail["results"]
+        assert "_diagnostics" not in detail["params"]
+        assert legacy["head_sha"] == ("old123" if legacy_metadata else "")
+        assert legacy["diagnostics"] == ({"degraded": 2} if legacy_metadata else {})
 
 
 def test_presentation_does_not_hide_detected_locations():
