@@ -1428,6 +1428,27 @@ class PgIndexStore(
         )
         return {r[0] for r in rows}
 
+    def count_files(self) -> int:
+        row = self._fetchone(
+            "SELECT COUNT(*) FROM files WHERE owner=%s AND repo=%s", (self._owner, self._repo)
+        )
+        return row[0]
+
+    def relationship_texts(self) -> tuple[list[str], list[str]]:
+        """Only symbols in files with a summary contribute to the grouping."""
+        scope = (self._owner, self._repo)
+        summaries = self._fetchall(
+            "SELECT DISTINCT summary FROM files WHERE owner=%s AND repo=%s AND summary != ''",
+            scope,
+        )
+        names = self._fetchall(
+            "SELECT DISTINCT s.name FROM symbols s JOIN files f "
+            "ON f.owner=s.owner AND f.repo=s.repo AND f.path=s.file_path "
+            "WHERE f.owner=%s AND f.repo=%s AND f.summary != ''",
+            scope,
+        )
+        return [r[0] for r in summaries], [r[0] for r in names]
+
     def list_indexed_files(
         self, *, path_prefix: str = "", limit: int = 50, offset: int = 0
     ) -> list[FileSummary]:
@@ -2055,6 +2076,15 @@ class PgIndexStore(
             (self._owner, self._repo),
         )
         return [r[0] for r in rows]
+
+    def get_all_external_refs(self) -> list[ExternalRef]:
+        rows = self._fetchall(
+            "SELECT r.file_path, r.kind, r.target, r.description FROM external_refs r "
+            "JOIN files f ON f.owner=r.owner AND f.repo=r.repo AND f.path=r.file_path "
+            "WHERE r.owner=%s AND r.repo=%s",
+            (self._owner, self._repo),
+        )
+        return [ExternalRef(*row) for row in rows]
 
     def _load_external_refs(self, path: str) -> list[ExternalRef]:
         rows = self._fetchall(

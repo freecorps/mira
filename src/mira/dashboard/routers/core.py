@@ -190,8 +190,8 @@ def list_activity(limit: int = 200, repo: str = "", q: str = "") -> ActivityResp
 
 
 @router.get("/api/stats", response_model=OrgStatsModel)
-def get_org_stats(period: str = "") -> OrgStatsModel:
-    """Aggregate stats across all repos, optionally filtered by period."""
+def get_org_stats(period: str = "", include_groups: bool = True) -> OrgStatsModel:
+    """Aggregate stats across repos. Skip content-based grouping for the dashboard cards."""
     since = _period_to_since(period) if period else None
 
     repos = _api._app_db.list_repos()
@@ -218,8 +218,11 @@ def get_org_stats(period: str = "") -> OrgStatsModel:
             store = IndexStore.open(
                 repo_record.owner, repo_record.repo, platform=repo_record.platform
             )
-            total_files += len(store.all_paths())
-            stats = store.get_review_stats(since=since)
+            try:
+                total_files += store.count_files()
+                stats = store.get_review_stats(since=since)
+            finally:
+                store.close()
             agg_stats["total_reviews"] += stats["total_reviews"]
             agg_stats["total_comments"] += stats["total_comments"]
             agg_stats["total_blockers"] += stats["total_blockers"]
@@ -233,7 +236,6 @@ def get_org_stats(period: str = "") -> OrgStatsModel:
             if stats["total_reviews"] > 0:
                 duration_sum += stats["avg_duration_ms"] * stats["total_reviews"]
                 review_count += stats["total_reviews"]
-            store.close()
         except Exception:
             logger.warning(
                 "Failed to read stats for %s/%s", repo_record.owner, repo_record.repo, exc_info=True
@@ -246,13 +248,15 @@ def get_org_stats(period: str = "") -> OrgStatsModel:
 
     # Get relationship counts
     total_edges = 0
-    total_groups = 0
+    total_groups = 0 if include_groups else None
     try:
         with _open_relationships() as rs:
-            total_edges = len(rs.resolve_edges())
-            total_groups = len(rs.group_repos(rs.repos))
+            edges = rs.resolve_edges(include_refs=False)
+            total_edges = len(edges)
+            if include_groups:
+                total_groups = len(rs.group_repos(rs.repos, edges=edges))
     except Exception:
-        pass
+        logger.warning("Failed to read relationship stats", exc_info=True)
 
     return OrgStatsModel(
         total_repos=total_repos,

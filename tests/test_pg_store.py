@@ -18,7 +18,7 @@ from mira.feedback.lifecycle import approve_candidate, version_rule
 from mira.feedback.models import LearningCandidate
 from mira.index import pg_store
 from mira.index.pg_store import _PG_SCHEMA, PgIndexStore
-from mira.index.store import IndexStore
+from mira.index.store import ExternalRef, FileSummary, IndexStore, SymbolInfo
 from mira.models import PRFingerprint
 
 
@@ -111,6 +111,29 @@ def fake_conn(monkeypatch):
 @pytest.fixture
 def store(fake_conn):
     return PgIndexStore("acme", "widgets", "postgresql://fake")
+
+
+def test_relationship_inputs_are_scoped_to_owner_and_repo(store):
+    for db, label in [
+        (store, "billing"),
+        (PgIndexStore("other", "widgets", "postgresql://fake"), "shipping"),
+        (PgIndexStore("acme", "gadgets", "postgresql://fake"), "orders"),
+    ]:
+        db.upsert_summary(
+            FileSummary(
+                "same.py",
+                "python",
+                label,
+                symbols=[SymbolInfo(label, "function", "", "")],
+                external_refs=[ExternalRef("same.py", "git_url", label)],
+            )
+        )
+    store.upsert_summary(
+        FileSummary("empty.py", "python", "", symbols=[SymbolInfo("hidden", "class", "", "")])
+    )
+    assert store.count_files() == 2
+    assert store.relationship_texts() == (["billing"], ["billing"])
+    assert store.get_all_external_refs() == [ExternalRef("same.py", "git_url", "billing")]
 
 
 def _fp(number, *, head_sha="sha", updated_at=0.0, paths=None, symbols=None):

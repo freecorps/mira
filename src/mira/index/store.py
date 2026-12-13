@@ -1376,6 +1376,18 @@ class IndexStore(
         rows = self._conn.execute("SELECT path FROM files").fetchall()
         return {r[0] for r in rows}
 
+    def count_files(self) -> int:
+        return self._conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+
+    def relationship_texts(self) -> tuple[list[str], list[str]]:
+        """Summaries and symbol names used for grouping, without loading file graphs."""
+        summaries = self._conn.execute("SELECT DISTINCT summary FROM files WHERE summary != ''")
+        names = self._conn.execute(
+            "SELECT DISTINCT s.name FROM symbols s JOIN files f ON f.path = s.file_path "
+            "WHERE f.summary != ''"
+        )
+        return [r[0] for r in summaries], [r[0] for r in names]
+
     def list_indexed_files(
         self, *, path_prefix: str = "", limit: int = 50, offset: int = 0
     ) -> list[FileSummary]:
@@ -2011,6 +2023,10 @@ class IndexStore(
         """Return all unique external ref targets."""
         rows = self._conn.execute("SELECT DISTINCT target FROM external_refs").fetchall()
         return [r[0] for r in rows]
+
+    def get_all_external_refs(self) -> list[ExternalRef]:
+        rows = self._conn.execute("SELECT file_path, kind, target, description FROM external_refs")
+        return [ExternalRef(*row) for row in rows]
 
     def _load_external_refs(self, path: str) -> list[ExternalRef]:
         rows = self._conn.execute(

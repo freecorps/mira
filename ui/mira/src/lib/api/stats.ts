@@ -5,7 +5,7 @@ import type { OrgStatsModel } from "./types"
 export const statsApi = {
   getOrgStats: (period?: "day" | "week" | "month") =>
     fetchJson<OrgStatsModel>(
-      period ? `/api/stats?period=${period}` : "/api/stats"
+      `/api/stats?include_groups=false${period ? `&period=${period}` : ""}`
     ),
 
   getTimeseries: (period: "day" | "week" | "month" = "day") =>
